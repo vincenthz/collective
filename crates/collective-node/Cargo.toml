@@ -1,0 +1,23 @@
+[package]
+name = "collective-node"
+description = "A runtime for collective: sockets, threads, port mapping and the network interfaces around the sans-IO protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+collective.workspace = true
+getrandom.workspace = true
+mio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+collective-relay.workspace = true

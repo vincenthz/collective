@@ -1,0 +1,14 @@
+[package]
+name = "collective"
+description = "Clients reaching the services of a collective, directly (LAN, NAT traversal) or through a relay: the protocol, sans-IO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cryptoxide.workspace = true
+hiss.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true

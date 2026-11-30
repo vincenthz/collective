@@ -1,0 +1,495 @@
+# The collective protocol, version 1
+
+A **collective** is a set of services, and the clients that may reach
+them, each an identity with its own key. Clients open sessions to
+services by their keys: directly when they can (same LAN, a hole punched
+through NATs, a mapped port), through the collective's **relay** when
+they can't. The relay is also the directory of the services, the keeper
+of the admin chain and the revocation list, and the oracle that tells a
+member its public address. Everything between a client and a service is
+encrypted end to end; the relay only ever forwards ciphertext.
+
+The ideas come from alienation (Noise sessions pinned to keys, structured
+control messages and raw data, a relay that forwards ciphertext) and from Tailscale
+(endpoint discovery, simultaneous pings, a DERP-like relay that is always
+there, sessions that move from the relay to a direct path without the
+application noticing).
+
+A relay may serve several collectives, kept apart. An application that
+uses collective holds one identity per collective it is in (as a client
+or as a service), and keeps it, its membership and its state as it likes:
+the library reads and writes no file of its own choosing.
+
+## Keys and names
+
+| what | type | held by |
+|---|---|---|
+| identity key | X25519 (Noise static key) | each client and each service |
+| admin key | Ed25519 | each admin; the first one's public key is the collective id |
+| relay key | X25519 | the relay |
+
+Keys, collective ids and invites are written in base32 (RFC 4648
+alphabet, lowercase, no padding) in groups of 5 characters joined by `-`:
+a 32-byte key is 52 characters, 62 with the dashes, e.g.
+`pggcm-ji7yl-cleyb-gnebx-adcra-dfmul-o22mu-akxjd-unvkc-wq6b5-da`.
+Reading ignores case, the dashes and spaces; the unused bits of the last
+character must be zero (one text per key). Inside control messages,
+keys, certificates, admin lists, revocation lists and signatures are
+MessagePack binary. In the files kept (a membership, a node's state, the
+relay's state), they are base64.
+
+The **collective id** is the Ed25519 public key of its first admin, the
+**founder**: certificates, admin lists, revocation lists, the relay and
+every handshake are bound to it.
+
+A name is 1 to 63 characters of `a-z 0-9 - _ .`, starting with a letter or
+a digit. Names are unique among a collective's services, and among its
+clients.
+
+## Roles
+
+Each identity is a **client** or a **service**, as its certificate says:
+
+- a client opens sessions (and streams) to services, and takes none;
+- a service takes sessions from clients, and opens none: neither to a
+  client nor to another service (an application that needs another
+  service holds a client identity too).
+
+The directory lists the services only, and the relay forwards only
+between a client and a service.
+
+## Certificates
+
+An identity is a member when it holds a certificate signed by an admin:
+
+```
+cert = 0x02                       version
+     | collective [32]            the founder's Ed25519 key
+     | role       u8              1: client, 2: service
+     | key        [32]            the identity's X25519 key
+     | issued_ms  u64             unix time, ms
+     | expires_ms u64             0: never
+     | name_len   u8 | name
+     | signer     [32]            the admin's Ed25519 key
+     | sig [64]                   Ed25519 by the signer over
+                                  "collective cert 2" || all of the above
+```
+
+A certificate is valid when its signature checks with `signer`, `signer`
+is on the current admin list, it hasn't expired, and its key isn't on the
+revocation list.
+
+### Admin list
+
+The admins are a chain of lists from the founder. List 0 is the founder
+alone, and isn't written; each list after it is
+
+```
+admins = 0x01 | collective [32] | seq u64 | prev [32] | issued_ms u64
+       | count u8 | admin [32] * count
+       | signer [32]
+       | sig [64]                Ed25519 by the signer over
+                                 "collective admins 1" || all of the above
+```
+
+List `seq` follows on list `seq - 1` when `prev` is
+`blake2s("collective admins 1" || list seq-1)` (zeros after list 0), its
+signer is an admin of list `seq - 1`, and it has 1 to 64 admins. Any admin
+may make the next list: add admins, remove others. A list that doesn't
+follow on the current one (a gap, another list with the same `seq`) is
+refused; the relay takes one change at a time, so it orders them, but it
+can't make a list.
+
+The relay keeps the chain and sends a member the lists it lacks (its
+`register` says up to which it knows); members also send them each other
+(their `hello` says which `seq` they have). A membership carries the chain
+as it was when given, a node's state the chain as far as it knows it.
+
+Removing an admin removes what its signature is worth: its certificates
+are no longer valid. So the admin who removes it signs again, in the same
+operation, every certificate the removed one signed, and the revocation
+list if it signed the current one (the next `seq`, the same keys). The
+relay hands each holder its new certificate (`cert {cert}`, at once or
+when it registers next) and the others get it in the directory; a node
+keeps it in its state, in place of its membership's. The removed key can
+still sign, but nothing it signs counts. An admin can't remove itself
+(another admin, who signs again what it signed, does), and the last admin
+can't go.
+
+### Revocation list
+
+```
+crl = 0x02 | collective [32] | seq u64 | issued_ms u64
+    | count u32 | key [32] * count
+    | signer [32]
+    | sig [64]                  Ed25519 by the signer over
+                                "collective crl 2" || all of the above
+```
+
+Signed by an admin (of the current list, when it is taken); the list
+with the highest `seq` wins. The relay keeps the latest and pushes it to
+the members; members also swap it peer to peer (their `hello` says which
+`seq` they have, and the one with the newer list sends it), so a revoked
+identity is refused by peers that never talk to the relay again.
+
+## Joining
+
+An identity becomes a member in one of three ways:
+
+- **A certificate for its key.** Its application hands its public key to
+  an admin's, which signs a certificate (any role, any name) and hands it
+  back with the relay's address: nothing goes through the relay before
+  the identity registers.
+- **An admin's own client.** An admin signs a client certificate for its
+  own identity key, and needs no one else.
+- **An invite, then an approval:**
+
+  1. An admin makes an invite, for a role: a random 16-byte token. The
+     relay is told `blake2s(token)`, the role, an optional name and an
+     expiry (24h by default). The invite given to the new identity is
+
+     ```
+     cv1:<base32(token[16] || collective[32] || relay_key[32]), grouped>@HOST:PORT
+     ```
+
+  2. The new identity connects to the relay (pinning `relay_key`, its
+     handshake bound to `collective`) and sends `join {token, name}`. The
+     relay keeps the request (key, role, name) and answers
+     `join_pending`.
+  3. An admin lists the pending requests and approves one: it signs the
+     certificate (the request's role and name) and sends it to the relay.
+     The invite is used up.
+  4. The relay hands `welcome {cert, admins}` to the identity (at once, or
+     the next time it asks with `join` again). The identity checks the
+     certificate against the admin chain (`admins`, from the founder): for
+     its own key, signed by an admin of the collective of its invite.
+
+The relay can't make members: certificates are only signed with admin
+keys.
+
+## Packets
+
+Over UDP a packet is one datagram. Over TCP (to the relay, or direct as a
+fallback) a packet is a u16 big-endian length then the packet. The first
+byte is its type:
+
+| type | name | layout |
+|---|---|---|
+| 1 | init | `sender u32`, Noise IK message 1 (96 bytes) |
+| 2 | resp | `sender u32`, `receiver u32`, Noise IK message 2 (48 bytes) |
+| 3 | data | `receiver u32`, `counter u64`, ciphertext (frames, then a 16-byte tag) |
+| 4 | probe | `nonce [8]`, zero padding to 32 bytes (to the relay, UDP only) |
+| 5 | probe_reply | `nonce [8]`, the address the probe came from |
+| 6 | relay_init | `sender u32`, `hint [8]`, Noise IK message 1 (96 bytes): an init to the relay |
+
+`sender` and `receiver` are the session indexes the two ends chose (random
+u32s), as in WireGuard: a data packet is found by its `receiver` index,
+not by the address it comes from, so a session survives a change of path
+or of address. A packet is at most 1200 bytes (1400 between a member
+and the relay, which wraps the 1200 of a forwarded packet).
+
+An address on the wire: `family u8` (4, 6, or 0 for none), then the IP (4
+or 16 bytes), then the port (u16).
+
+### Handshake
+
+`Noise_IK_25519_ChaChaPoly_BLAKE2s`. The prologue is
+`"collective peer 1" || collective` between a client and a service and
+`"collective relay 1" || collective` with the relay, so neither can be
+taken for the other, nor a session from another collective.
+
+- The initiator (a client, or a member to the relay) knows the
+  responder's key (the directory, a remembered service, the invite). A
+  client answers no init.
+- The responder answers any well-formed init (the certificate comes
+  after), and drops sessions that haven't shown a valid certificate within
+  5s.
+- The init is sent on every candidate path at once (the relay, each
+  endpoint). The responder answers the first copy, on the path it came
+  from, and ignores the others (same initiator ephemeral).
+- The initiator sends again after 1s, 2s, 4s (new handshakes), and gives up
+  after 10s.
+- **Key confirmation.** A responder session only replaces an established
+  one when a valid data packet arrives on it: a replayed init gets a
+  response no one can use, and changes nothing.
+- **Simultaneous opens.** A member that gets an init from a peer while
+  its own init to that peer is pending answers it only if its key is
+  greater (byte-wise) than the peer's; otherwise it ignores it and waits
+  for the answer to its own.
+
+Transport: hiss datagram mode, the `counter` explicit in each data packet
+(the AEAD's nonce, the header its associated data), the keys ratcheting
+every 2^20 packets per direction (Noise `Rekey`). The counter is also the
+packet number of the reliability layer. A counter already seen, or more
+than 4096 behind the highest, is dropped (replay).
+
+### Frames
+
+The plaintext of a data packet is a sequence of frames. Numbers are QUIC
+varints (1, 2, 4 or 8 bytes, the top two bits giving the length).
+
+| type | name | content |
+|---|---|---|
+| 0 | padding | the rest of the packet is zeros |
+| 1 | ping | nothing: asks for an ack |
+| 2 | ack | `largest`, `delay_us`, `ranges`, `first`, then `ranges` × (`gap`, `len`) as in QUIC |
+| 3 | stream | `id`, `offset`, `len`, data |
+| 4 | stream_fin | the same, and the stream ends after it |
+| 5 | max_stream_data | `id`, `max`: the peer may send up to `max` bytes on `id` |
+| 6 | reset_stream | `id`, `code`: the sender abandons the stream |
+| 7 | stop_sending | `id`, `code`: the receiver doesn't want more |
+| 8 | datagram | `len`, data: unreliable, not retransmitted |
+| 9 | path_challenge | `data [8]` |
+| 10 | path_response | `data [8]`, the address the challenge came from (family 0 when not UDP) |
+| 11 | close | `code`, `len`, reason |
+
+Every frame but `ack`, `padding` and `close` asks for an ack.
+
+### Reliability, flow and congestion control
+
+QUIC's (RFC 9002) in small:
+
+- ACKs carry ranges; one is sent after two packets that ask for one, or
+  25 ms after the first.
+- A packet is lost when 3 later ones are acked, or when it is 9/8 of the
+  RTT older than one acked. A probe timeout (srtt + 4·rttvar + 25 ms,
+  doubling) sends a ping, or the oldest data again.
+- Lost stream data is sent again in new packets (a counter is never
+  reused).
+- NewReno: 10 packets to start, halved on loss once per round, 2 at
+  least. Datagrams count against the window and are dropped, not queued,
+  when it is full.
+- Each stream may receive 1 MiB beyond what its reader consumed; more is
+  granted with `max_stream_data` as the reader consumes.
+- When the session moves to another path, the RTT and the window start
+  again.
+
+### Streams
+
+- Stream 0 is the **control stream**, open from the start.
+- The initiator of the session opens odd ids, the responder even ids
+  (from 2), by sending on them. Ids are not reused.
+- A stream is bidirectional; each direction ends with a `stream_fin` or a
+  `reset_stream`.
+- The first bytes of an application stream name the service it is for:
+  `len u8`, then the name (UTF-8). The accepting side reads it before
+  handing the stream to the application.
+
+On the control stream a message is a u32 big-endian length then one
+MessagePack map (1 MiB at most), nothing after it. Its `t` field (a
+string) names the message; its other keys are the fields below. Unknown
+fields and unknown messages are ignored; a field that is optional may be
+missing or nil.
+
+Only this part of MessagePack is used, and a message that uses any other
+is malformed (and skipped):
+
+| type | forms |
+|---|---|
+| nil, false, true | `c0`, `c2`, `c3` |
+| unsigned integer | positive fixint, `cc`–`cf` (uint 8 to 64) |
+| string (UTF-8) | fixstr, `d9`–`db` |
+| binary | `c4`–`c6` |
+| array | fixarray, `dc`, `dd` |
+| map | fixmap, `de`, `df`; keys are strings, each once, 64 entries at most |
+
+No negative integers, floats or extensions; values nest 8 deep at most.
+Fields hold unsigned integers (`id`, `crl` and `admins` in `hello`,
+`register` and `registered`, `*_ms`), strings (names, addresses, `kind`,
+`role`: `"client"` or `"service"`, `message`), booleans (`online`), binary
+(`cert`, `crl` lists, admin lists, `sig`, `op`; keys, `signer` and
+`token_hash` are 32 bytes, `token` 16, `sig` 64), arrays and maps of
+those.
+
+Below, messages are shown as JSON for reading; `<bin>` is a binary
+value.
+
+## Between a client and a service
+
+The first message each side sends on the control stream:
+
+```json
+{"t":"hello","cert":<bin>,"crl":7,"admins":2,"endpoints":[{"addr":"192.168.1.20:7701","kind":"local"}]}
+```
+
+Nothing but `hello` (and `admins`) is accepted (nor any stream opened)
+until the peer's certificate checks: for the key of the handshake, of the
+other role (a client's to a service, a service's to a client), signed by
+a current admin, not expired, not revoked. A certificate whose signer
+isn't an admin the receiver knows, from a peer whose `hello` shows a
+later admin list, waits for that list: the peer sends it. Then:
+
+- `{"t":"endpoints","endpoints":[...]}`: where the sender can be reached
+  now (sent again when that changes). This is Tailscale's *call me maybe*:
+  as soon as a side learns the other's endpoints it pings them, while the
+  other pings its own, so both NATs see outgoing packets and let the
+  answers in.
+- `{"t":"crl","crl":<bin>}`: from the side whose `hello` showed the
+  newer list.
+- `{"t":"admins","lists":[<bin>,...]}`: the admin lists after the other
+  side's `admins`, in order, from the side that has them.
+
+Streams are opened by the client only; one a service opens is stopped.
+
+Endpoint kinds: `local` (an interface address and the member's port),
+`reflexive` (as the relay saw it), `mapped` (a port mapped on the router),
+`advertised` (given in the configuration: a forwarded port, a DNS name;
+port 0 means the member's own port). A name is looked up by its member,
+which sends the address: an endpoint that isn't an address is ignored.
+
+### Paths
+
+A session is not tied to a path. The paths to a peer:
+
+1. **direct UDP** to one of its endpoints;
+2. **direct TCP** to a `local` or `advertised` endpoint (the member
+   listens on TCP at its UDP port), when UDP doesn't get through;
+3. **the relay**, always there while the relay session is up.
+
+Finding and keeping a direct path:
+
+- On a new session, on new endpoints (from `hello`, `endpoints`, the
+  directory), and every 20s while the session is in use: a
+  `path_challenge` to every endpoint. The answer comes back from where it
+  was sent: that path works, and its RTT is measured. A challenge that
+  arrives from an address we didn't know (a NAT's mapping) makes it a new
+  candidate (as ICE's peer-reflexive ones).
+- A challenge that arrives on a direct path not trusted yet gets a
+  challenge back on that path, besides the response: it got through, so
+  the way back is likely open too (our own pings opened our NAT), and
+  checking it at once saves waiting for the next round. With both sides
+  pinging each other's reflexive endpoints, this is the hole punch: the
+  first pings are dropped by the NAT in front of the other side, and the
+  ones after that get through.
+- A direct path is trusted for 6.5s after its last answer. While the
+  session is in use, the path in use gets a challenge every 3s.
+- The session uses the trusted direct UDP path with the lowest RTT; else a
+  direct TCP one; else the relay. It moves to another direct path only
+  for an RTT better by 10%, and by 1 ms at least (so two paths of about
+  the same RTT, on the LAN, don't flap).
+- After 2s of challenges without a UDP answer, TCP connections are tried
+  to the `local` and `advertised` endpoints.
+
+A session is **in use** while it has open streams or carried application
+data in the last 45s. A ping goes out after 10s without sending anything
+(it keeps NAT mappings open). A session that received nothing for 30s is
+dead: its streams fail. A session between a client and a service with no open stream and
+no application data for 120s is closed (the relay session never is).
+
+A member configured not to go direct doesn't probe at all: no
+challenges, no answers to them, no reflexive address, no endpoints. All its
+sessions go through the relay.
+
+**Closing.** `close` is sent once the data already queued is out (acked),
+or after 1s, whichever comes first, so that a last message (a revocation
+list, the end of a stream) isn't lost to the close.
+
+### Finding out where we are
+
+- **Local**: the addresses of the interfaces (not loopback, not IPv6
+  link-local) with the member's port.
+- **Reflexive**: a `probe` to the relay's UDP port (on each of its
+  addresses, v4 and v6) from the member's UDP socket, at start and every
+  20s; the `probe_reply` gives the address the NAT maps that socket to.
+  The relay also tells it on the control stream.
+- **Mapped**: PCP, then NAT-PMP, then UPnP IGD on the default gateway,
+  for the member's UDP port, for 2 hours, renewed after 1.
+
+## The relay
+
+The relay listens on one port, UDP and TCP (7700 by default). A member
+has one session with it, UDP if it answers within 1s, TCP otherwise
+(trying again from 1s up to 30s apart). It's a session as between a
+client and a service (packets, frames, control stream) where the relay is
+the responder.
+
+**Several collectives.** A relay serves the collectives its operator
+added (by their ids), and may add and remove them while it runs. A session
+with the relay is with one collective, the one whose prologue the
+handshake used. Since the relay must know the prologue to read the init,
+the init to the relay is a `relay_init`, which names the collective by a
+hint:
+
+```
+hint = blake2s("collective relay hint 1" || relay_key || collective)[..8]
+```
+
+(so whoever watches doesn't learn the collective's id, nor link its
+sessions across relays). The relay doesn't answer an init for a
+collective it doesn't serve, nor a plain `init`. Everything below is per
+collective: the directory, the pushes, invites and requests, the admin
+chain and the revocation list, the admins' operations (signed by one of
+that collective's admins), and forwarding, which only goes to members of
+the session's own collective. Probes are answered for anyone.
+
+### Control messages
+
+Requests carry an `id`, which their reply has too; pushes have none.
+
+Member to relay:
+
+| message | reply |
+|---|---|
+| `register {cert, admins, endpoints}` | `registered {observed, crl}`: then pushes |
+| `endpoints {endpoints}` | none |
+| `directory {cert?}` | `directory {members}`: each service's `{cert, online, endpoints}` |
+| `join {token, name}` | `join_pending {}`, or `welcome {cert, admins}` once approved |
+| `admin {op, signer, sig}` | `admin_ok {...}` |
+
+and any request may get `error {message}` instead.
+
+On `register`, before `registered`, the relay sends `admins {lists}` (the
+lists after the member's `admins`) and, if it holds a certificate for the
+key signed again since the one shown, `cert {cert}`; it registers the
+member with that one. A certificate shown whose signer is no admin now is
+refused, unless the relay holds one signed again.
+
+Relay to member (pushes): `member {member}` when a service registers,
+changes endpoints or goes away (`online: false`); `crl {crl}` when there is
+a new list; `admins {lists}` when there is a new admin list; `cert {cert}`
+when its certificate was signed again; `replaced {}` when the same key
+registered from elsewhere (the newest registration wins; the replaced one
+stops). A member whose certificate is no longer valid (its signer went,
+and it wasn't signed again) loses its session.
+
+`admin`: `op` is binary holding the MessagePack of the operation (a map
+whose `op` field names it), `sig` the Ed25519 signature by `signer` of
+`"collective admin 1" || handshake_hash || op` (the hash of this session's
+handshake, so it can't be replayed elsewhere). The relay checks that
+`signer` is a current admin and the signature over those exact bytes
+before it reads them; an operation it doesn't know gets an `error`:
+
+| op | does |
+|---|---|
+| `{"op":"invite","token_hash","role","name","expires_ms"}` | adds an invite, for a client or a service |
+| `{"op":"invites"}` | lists them |
+| `{"op":"pending"}` | lists the join requests (each with its role) |
+| `{"op":"approve","cert"}` | makes a member (the request's role and name), uses the invite up |
+| `{"op":"deny","key"}` | drops a request |
+| `{"op":"revoke","crl"}` | a new revocation list (it is itself signed) |
+| `{"op":"remove","key"}` | forgets a member (revoke it too) |
+| `{"op":"state"}` | `admin_ok {certs, crl, admins}`: every certificate the relay holds, the revocation list, the admin chain |
+| `{"op":"admins","list","certs","crl"?}` | the next admin list, with the certificates (and the revocation list) signed again in place of those of the admins it drops |
+
+Only members may use `directory`: one that doesn't register shows its
+certificate in the request (`cert`), which the relay checks and
+remembers. Only registered members may send `endpoints` and forward.
+
+### Forwarding
+
+A `datagram` frame from a member to the relay is `0x01 || to [32] ||
+packet`; the relay sends it to that member's session as `0x02 || from [32]
+|| packet`, if one is a client and the other a service. The packet is one
+between them (an init, a resp, a data packet), so the relay forwards what
+it can't read. Datagrams that don't fit the window are dropped: the
+reliability between the two makes up for it.
+
+## Not done (yet)
+
+- Several relays (the directory entry and the endpoint kinds leave room
+  for a `home relay`; a member would reach a peer at the peer's relay).
+- Re-handshakes on a timer (the keys ratchet, but the handshake's
+  ephemeral keys stay for the life of a session), cookies against init
+  floods.
+- Connection-level flow control (only streams have windows), pacing.
+- Hard NAT tricks (birthday probing of port ranges).

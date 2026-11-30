@@ -1,0 +1,846 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Collective Client Workflow</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<style>
+/* Layout: one reading column (~72ch) with full-width diagram plates; every line colour means one path kind, everywhere */
+:root {
+  --bg: #f2f5f4;
+  --surface: #ffffff;
+  --ink: #15211f;
+  --muted: #5a6865;
+  --line: #d2dad7;
+  --hl: #e6efec;
+  --relay: #b0640c;     /* anything carried by the session with the relay */
+  --direct: #0d7a69;    /* member to member, no relay */
+  --admin: #b0365a;     /* needs admin.key */
+  --local: #46545a;     /* inside one machine */
+  --relay-soft: #f6e8d6;
+  --direct-soft: #d7eee9;
+  --admin-soft: #f5dde4;
+  --display: "IBM Plex Sans Condensed", "Arial Narrow", "Helvetica Neue", Arial, sans-serif;
+  --sans: "IBM Plex Sans", "Helvetica Neue", Arial, system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1514; --surface: #151f1d; --ink: #e2ebe8; --muted: #92a29e; --line: #2a3734; --hl: #1d2a28;
+    --relay: #e6a03e; --direct: #3cc0a6; --admin: #ea7c99; --local: #a8b6b2;
+    --relay-soft: #3a2a14; --direct-soft: #12332d; --admin-soft: #3b1c26;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1514; --surface: #151f1d; --ink: #e2ebe8; --muted: #92a29e; --line: #2a3734; --hl: #1d2a28;
+  --relay: #e6a03e; --direct: #3cc0a6; --admin: #ea7c99; --local: #a8b6b2;
+  --relay-soft: #3a2a14; --direct-soft: #12332d; --admin-soft: #3b1c26;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 16px/1.6 var(--sans);
+  padding-block: 0 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+.page { max-width: 1060px; margin: 0 auto; display: grid; gap: 72px; }
+.prose { max-width: 70ch; }
+h1, h2, h3 { font-family: var(--display); font-weight: 600; line-height: 1.15; text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(2.2rem, 5vw, 3.4rem); letter-spacing: -0.01em; }
+h2 { font-size: 1.9rem; }
+h3 { font-size: 1.15rem; font-weight: 600; }
+p { margin: 0; }
+code, .mono { font-family: var(--mono); font-size: 0.88em; }
+a { color: var(--direct); }
+a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--direct); outline-offset: 2px; }
+.eyebrow { font: 500 12px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+section { display: grid; gap: 20px; min-width: 0; }
+.lede { font-size: 1.15rem; color: var(--ink); }
+.muted { color: var(--muted); }
+
+header.top { padding-top: 48px; display: grid; gap: 20px; }
+nav.toc { display: flex; flex-wrap: wrap; gap: 6px 18px; font: 13px/1.4 var(--mono); }
+nav.toc a { color: var(--muted); text-decoration: none; border-bottom: 1px solid var(--line); }
+nav.toc a:hover { color: var(--ink); border-color: var(--ink); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 10px 26px; font-size: 14px; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.sw { width: 28px; height: 0; border-top: 3px solid; display: inline-block; }
+.sw.relay { border-color: var(--relay); }
+.sw.direct { border-color: var(--direct); }
+.sw.local { border-color: var(--local); }
+.sw.oob { border-color: var(--muted); border-top-style: dashed; }
+.sw.admin { border-color: var(--admin); }
+
+.plate { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px; min-width: 0; }
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+svg { display: block; }
+svg.diagram { width: 100%; height: auto; min-width: 760px; }
+
+/* svg text and marks */
+.t { fill: var(--ink); font: 13px var(--sans); }
+.tb { fill: var(--ink); font: 600 15px var(--display); }
+.ts { fill: var(--muted); font: 11.5px var(--sans); }
+.tm { fill: var(--ink); font: 12px var(--mono); }
+.tms { fill: var(--muted); font: 11px var(--mono); }
+.halo { paint-order: stroke; stroke: var(--surface); stroke-width: 5px; stroke-linejoin: round; }
+.box { fill: var(--surface); stroke: var(--ink); stroke-width: 1.3; }
+.box.soft { stroke: var(--line); }
+.box.relaybox { fill: var(--relay-soft); stroke: var(--relay); }
+.box.adminbox { fill: var(--admin-soft); stroke: var(--admin); }
+.zone { fill: none; stroke: var(--muted); stroke-width: 1; stroke-dasharray: 5 5; }
+.nat { fill: var(--bg); stroke: var(--muted); stroke-width: 1.2; }
+.lifeline { stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 3 4; }
+.k-relay { stroke: var(--relay); }
+.k-direct { stroke: var(--direct); }
+.k-local { stroke: var(--local); }
+.k-admin { stroke: var(--admin); }
+.k-oob { stroke: var(--muted); stroke-dasharray: 6 5; }
+.f-relay { fill: var(--relay); } .f-direct { fill: var(--direct); } .f-local { fill: var(--local); }
+.f-admin { fill: var(--admin); } .f-oob { fill: var(--muted); }
+.msg { fill: none; stroke-width: 2; }
+.ring { fill: var(--surface); stroke: var(--relay); stroke-width: 2; }
+.xmark { fill: var(--admin); font: 600 14px var(--sans); }
+.num { fill: var(--muted); font: 500 11px var(--mono); }
+.rowbg { fill: transparent; }
+.row { cursor: pointer; }
+.row:hover .rowbg { fill: var(--hl); }
+.row.active .rowbg { fill: var(--hl); }
+.row.active .num { fill: var(--ink); font-weight: 600; }
+.note-relay { fill: var(--relay-soft); stroke: var(--relay); }
+.note-direct { fill: var(--direct-soft); stroke: var(--direct); }
+.note-admin { fill: var(--admin-soft); stroke: var(--admin); }
+.note-local { fill: var(--surface); stroke: var(--local); }
+.notebox { stroke-width: 1.2; }
+.grid { stroke: var(--line); stroke-width: 1; }
+.dot { stroke: var(--surface); stroke-width: 2; }
+
+/* step explanations */
+ol.steps { list-style: none; margin: 0; padding: 0; columns: 2 380px; column-gap: 36px; }
+ol.steps li { break-inside: avoid; display: grid; grid-template-columns: 30px 1fr; gap: 4px; padding: 6px 8px; border-radius: 4px; cursor: pointer; font-size: 14.5px; line-height: 1.5; }
+ol.steps li:hover, ol.steps li.active { background: var(--hl); }
+ol.steps li .n { font: 500 12px/1.9 var(--mono); color: var(--muted); }
+ol.steps li.active .n { color: var(--ink); font-weight: 600; }
+ol.steps li strong { font-weight: 600; }
+
+/* lifecycle */
+.life { display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; }
+.state { flex: 1 1 150px; min-width: 0; display: grid; gap: 6px; align-content: start; padding: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+.state .name { font: 600 17px/1.2 var(--display); }
+.state .via { font: 12px/1.4 var(--mono); color: var(--relay); }
+.state .via.admin { color: var(--admin); }
+.state .via.local { color: var(--local); }
+.state .via.direct { color: var(--direct); }
+.state p { font-size: 13.5px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; }
+.state.end { border-style: dashed; }
+
+/* path ladder */
+.ladder { display: grid; gap: 10px; }
+.rung { display: grid; grid-template-columns: 44px 1fr; gap: 14px; align-items: start; padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--c, var(--line)); border-radius: 4px; }
+.rung .rank { font: 600 26px/1 var(--display); color: var(--c); }
+.rung h3 { margin-bottom: 4px; }
+.rung p { font-size: 14.5px; color: var(--muted); }
+.rung p + p { margin-top: 4px; }
+
+/* packet strips */
+.stack { display: grid; gap: 6px; min-width: 680px; }
+.stack .cap { font: 12px/1.4 var(--mono); color: var(--muted); padding: 8px 0 2px; }
+.strip { display: flex; border: 1px solid var(--line); border-radius: 3px; overflow: hidden; font: 12px/1.3 var(--mono); }
+.seg { padding: 7px 9px; border-right: 1px solid var(--line); flex: 0 0 auto; display: grid; gap: 2px; background: var(--surface); }
+.seg:last-child { border-right: 0; }
+.seg small { color: var(--muted); font-size: 10.5px; }
+.seg.grow { flex: 1 1 auto; }
+.seg.enc { background: repeating-linear-gradient(135deg, var(--surface) 0 6px, var(--hl) 6px 12px); }
+.seg.r { box-shadow: inset 0 3px 0 var(--relay); }
+.seg.d { box-shadow: inset 0 3px 0 var(--direct); }
+.seg.nest { padding: 4px; display: flex; gap: 0; }
+.seg.nest > .strip { flex: 1; }
+.arrow-down { font: 12px var(--mono); color: var(--muted); padding-left: 10px; }
+
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 18px; display: grid; gap: 10px; align-content: start; min-width: 0; }
+.card p { font-size: 15px; }
+pre { margin: 0; font: 13px/1.6 var(--mono); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 16px; overflow-x: auto; }
+pre .c { color: var(--muted); }
+pre .k { color: var(--direct); }
+.formula { font: 12.5px/1.6 var(--mono); background: var(--bg); border-radius: 4px; padding: 10px 12px; overflow-x: auto; white-space: pre; }
+
+table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
+th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font: 500 12px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+td code { white-space: nowrap; }
+.tablewrap { overflow-x: auto; }
+.tablewrap table { min-width: 560px; }
+.card .tablewrap table { min-width: 0; }
+.pill { display: inline-block; font: 500 11px/1 var(--mono); padding: 4px 7px; border-radius: 99px; border: 1px solid; white-space: nowrap; }
+.pill.relay { color: var(--relay); } .pill.direct { color: var(--direct); } .pill.local { color: var(--local); }
+
+footer { color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 16px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .row .rowbg, ol.steps li { transition: background-color 120ms, fill 120ms; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="top">
+  <div class="eyebrow">collective · protocol v1 · seen from a member</div>
+  <h1>How a machine lives in a collective</h1>
+  <p class="lede prose">An application embeds the library and asks for a stream to <code>desktop</code>, service <code>echo</code>. Everything on this page is what the machine does to make that work: getting in, staying reachable, finding the other machine, and moving the session off the relay onto a direct path without the application noticing.</p>
+  <div class="legend" aria-label="Line colours">
+    <span><i class="sw relay"></i>through the relay session</span>
+    <span><i class="sw direct"></i>direct, member to member</span>
+    <span><i class="sw local"></i>inside one machine</span>
+    <span><i class="sw admin"></i>needs <code>admin.key</code></span>
+    <span><i class="sw oob"></i>outside collective (chat, mail)</span>
+  </div>
+  <nav class="toc" aria-label="Sections">
+    <a href="#pieces">the pieces</a><a href="#life">a member's life</a><a href="#join">joining</a><a href="#start">starting the node</a><a href="#connect">opening a stream</a><a href="#paths">choosing a path</a><a href="#timers">timers</a><a href="#wire">on the wire</a><a href="#revoke">revocation</a><a href="#lan">LAN and apps</a><a href="#api">the API</a>
+  </nav>
+</header>
+
+<!-- ============ PIECES ============ -->
+<section id="pieces">
+  <div class="eyebrow">the pieces</div>
+  <h2>Members behind NATs, one relay everyone can reach</h2>
+  <p class="prose">Members need no open port. Each keeps one session with the relay, which is always there: it is the directory, tells a machine its public address, and forwards packets it cannot read. Two members talk directly whenever a path exists: on the same LAN, or through both NATs after a hole punch.</p>
+  <div class="plate scroll">
+    <svg class="diagram" viewBox="0 0 960 440" role="img" aria-label="Topology: laptop and nas on a home LAN, desktop on an office LAN, each with a session to the relay; laptop and desktop connected directly through both NATs; laptop and nas directly on the LAN.">
+      <!-- zones -->
+      <rect class="zone" x="20" y="182" width="420" height="238" rx="10"/>
+      <text class="ts" x="36" y="408">home LAN</text>
+      <rect class="zone" x="520" y="182" width="420" height="238" rx="10"/>
+      <text class="ts" x="536" y="408">office LAN</text>
+      <text class="ts" x="20" y="140">the internet</text>
+
+      <!-- sessions with the relay -->
+      <path class="msg k-relay" d="M105 272 L215 180 L455 104"/>
+      <path class="msg k-relay" d="M335 334 L230 180 L470 104"/>
+      <path class="msg k-relay" d="M840 272 L745 180 L505 104"/>
+      <!-- direct paths -->
+      <path class="msg k-direct" style="stroke-width:3" d="M170 272 L240 180 L720 180 L790 272"/>
+      <path class="msg k-direct" style="stroke-dasharray:2 4;stroke-width:2.5" d="M200 318 C 228 318, 225 366, 262 366"/>
+
+      <!-- relay -->
+      <rect class="box relaybox" x="385" y="24" width="190" height="80" rx="6"/>
+      <text class="tb" x="480" y="50" text-anchor="middle">relay</text>
+      <text class="tm" x="480" y="70" text-anchor="middle">relay.example.org:7700</text>
+      <text class="ts" x="480" y="89" text-anchor="middle">one port, UDP and TCP</text>
+
+      <!-- NATs -->
+      <rect class="nat" x="190" y="166" width="70" height="28" rx="4"/>
+      <text class="tms" x="225" y="184" text-anchor="middle">NAT</text>
+      <rect class="nat" x="710" y="166" width="70" height="28" rx="4"/>
+      <text class="tms" x="745" y="184" text-anchor="middle">NAT</text>
+
+      <!-- members -->
+      <rect class="box adminbox" x="50" y="272" width="155" height="64" rx="5"/>
+      <text class="tb" x="64" y="298">laptop</text>
+      <text class="ts" x="64" y="318">member + admin.key</text>
+      <rect class="box" x="262" y="334" width="150" height="64" rx="5"/>
+      <text class="tb" x="276" y="360">nas</text>
+      <text class="ts" x="276" y="380">member</text>
+      <rect class="box" x="745" y="272" width="170" height="64" rx="5"/>
+      <text class="tb" x="759" y="298">desktop</text>
+      <text class="tms" x="759" y="318">--serve ssh,web</text>
+
+      <!-- labels -->
+      <text class="tm halo" x="480" y="172" text-anchor="middle" style="fill:var(--direct)">direct UDP, after the hole punch</text>
+      <text class="ts halo" x="50" y="362">direct on the LAN,</text>
+      <text class="ts halo" x="50" y="377">found by mDNS</text>
+      <text class="ts halo" x="300" y="128" text-anchor="end" style="fill:var(--relay)">session with the relay</text>
+      <text class="ts halo" x="300" y="143" text-anchor="end" style="fill:var(--relay)">register · directory · pushes · forwarding</text>
+
+      <!-- relay notes -->
+      <text class="t" x="612" y="40">The relay keeps, per collective:</text>
+      <text class="ts" x="612" y="58">the directory: key, name, endpoints, online</text>
+      <text class="ts" x="612" y="74">join requests and invites (hashed)</text>
+      <text class="ts" x="612" y="90">the latest revocation list</text>
+      <text class="ts" x="612" y="110">It never sees what members say to each other.</text>
+      <text class="t" x="20" y="40">Each member keeps:</text>
+      <text class="ts" x="20" y="58">its X25519 key</text>
+      <text class="ts" x="20" y="74">member.json: certificate + LAN secret</text>
+      <text class="ts" x="20" y="90">peers.json: the peers it remembers</text>
+    </svg>
+  </div>
+</section>
+
+<!-- ============ LIFE ============ -->
+<section id="life">
+  <div class="eyebrow">a member's life</div>
+  <h2>From a bare machine to an open stream</h2>
+  <p class="prose">Each step needs the one before it. The line under each state is what moves the machine into it.</p>
+  <div class="life">
+    <div class="state">
+      <div class="via local">first run</div>
+      <div class="name">Not a member</div>
+      <p>It has a key, <code>~/.config/collective/key</code>, and nothing else.</p>
+    </div>
+    <div class="state">
+      <div class="via">collective join cv1:…</div>
+      <div class="name">Waiting</div>
+      <p>The relay holds its request: key and name. The machine waits for the admin.</p>
+    </div>
+    <div class="state">
+      <div class="via admin">collective approve desktop</div>
+      <div class="name">Member</div>
+      <p><code>member.json</code> holds its signed certificate and the LAN secret. Valid on any network.</p>
+    </div>
+    <div class="state">
+      <div class="via local">collective run · Node::start</div>
+      <div class="name">Online</div>
+      <p>Registered at the relay, listed in the directory, announcing itself on the LAN.</p>
+    </div>
+    <div class="state">
+      <div class="via direct">connect · accept</div>
+      <div class="name">In session</div>
+      <p>One session per peer, made on demand, carrying any number of streams. Closed after 120 s unused.</p>
+    </div>
+    <div class="state end">
+      <div class="via admin">collective revoke desktop</div>
+      <div class="name">Revoked</div>
+      <p>Its key is on the signed list. Every member refuses it, even ones that no longer talk to the relay.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ JOIN ============ -->
+<section id="join">
+  <div class="eyebrow">joining</div>
+  <h2>Invite, then approval</h2>
+  <p class="prose">The relay brokers the request but cannot make a member: only the admin key signs certificates, and the LAN secret is sealed to the new machine's key. Click a step to follow it in the diagram.</p>
+  <div class="plate scroll"><svg class="diagram" id="seq-join"></svg></div>
+  <ol class="steps" id="steps-join"></ol>
+</section>
+
+<!-- ============ START ============ -->
+<section id="start">
+  <div class="eyebrow">starting the node</div>
+  <h2>Getting online: where am I, who else is here</h2>
+  <p class="prose"><code>collective run</code> or <code>Node::start</code> does the same thing: open the port, learn every address this machine can be reached at, tell the relay, and learn about everyone else. No stream is opened yet.</p>
+  <div class="plate scroll"><svg class="diagram" id="seq-start"></svg></div>
+  <ol class="steps" id="steps-start"></ol>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>endpoint kind</th><th>where it comes from</th><th>example</th></tr></thead>
+      <tbody>
+        <tr><td><code>local</code></td><td>each interface address (not loopback, not IPv6 link-local) with the machine's port</td><td><code>192.168.1.20:7701</code></td></tr>
+        <tr><td><code>reflexive</code></td><td>the address the relay saw the probe come from: the NAT's public mapping</td><td><code>203.0.113.7:41822</code></td></tr>
+        <tr><td><code>mapped</code></td><td>a port the router opened on request (PCP, NAT-PMP, UPnP IGD)</td><td><code>203.0.113.7:7701</code></td></tr>
+        <tr><td><code>advertised</code></td><td><code>--advertise HOST:PORT</code>: a forwarded port, a DNS name</td><td><code>home.example.net:7701</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ============ CONNECT ============ -->
+<section id="connect">
+  <div class="eyebrow">opening a stream</div>
+  <h2><code>node.connect("desktop", "echo")</code>, packet by packet</h2>
+  <p class="prose">The session starts wherever it can, usually through the relay, and the application gets its stream at once. Meanwhile both sides ping each other's endpoints. When a direct path answers, the session moves onto it: same session index, same streams, nothing for the application to do.</p>
+  <div class="plate scroll"><svg class="diagram" id="seq-connect"></svg></div>
+  <ol class="steps" id="steps-connect"></ol>
+</section>
+
+<!-- ============ PATHS ============ -->
+<section id="paths">
+  <div class="eyebrow">choosing a path</div>
+  <h2>Which path a session uses</h2>
+  <p class="prose">A session is not tied to a path. Data packets are found by their receiver index, not by the address they came from, so the session can change path or address between two packets. The node picks, in this order:</p>
+  <div class="ladder">
+    <div class="rung" style="--c: var(--direct)">
+      <div class="rank">1</div>
+      <div>
+        <h3>Direct UDP, the trusted endpoint with the lowest RTT</h3>
+        <p>Trusted for 6.5 s after its last <code>path_response</code>. The path in use is challenged every 3 s while the session is in use.</p>
+        <p>It moves to another direct path only when that one is at least 10% and 1 ms faster, so two LAN paths of about the same RTT don't flap.</p>
+      </div>
+    </div>
+    <div class="rung" style="--c: var(--direct)">
+      <div class="rank">2</div>
+      <div>
+        <h3>Direct TCP to a <code>local</code> or <code>advertised</code> endpoint</h3>
+        <p>Tried after 2 s of challenges without any UDP answer, for networks that drop UDP. Every machine listens on TCP at its UDP port.</p>
+      </div>
+    </div>
+    <div class="rung" style="--c: var(--relay)">
+      <div class="rank">3</div>
+      <div>
+        <h3>The relay</h3>
+        <p>Always there while the relay session is up. Two symmetric NATs, a firewall dropping UDP, or <code>--no-direct</code> end here. Traffic still flows, end to end encrypted.</p>
+      </div>
+    </div>
+  </div>
+  <p class="prose muted">When the session moves, its RTT estimate and congestion window start again. <code>node.status()</code> and <code>collective ping</code> show the current one: <code>via udp 192.168.1.20:7701</code>, <code>via tcp …</code>, or <code>via relay</code>.</p>
+</section>
+
+<!-- ============ TIMERS ============ -->
+<section id="timers">
+  <div class="eyebrow">timers</div>
+  <h2>The clock a member runs on</h2>
+  <p class="prose">Every timer a member keeps, on one log scale of seconds.</p>
+  <div class="plate scroll"><svg class="diagram" id="timers-chart"></svg></div>
+  <p class="prose muted">A session is <em>in use</em> while it has open streams or carried application data in the last 45 s. The relay session is never closed for being idle.</p>
+</section>
+
+<!-- ============ WIRE ============ -->
+<section id="wire">
+  <div class="eyebrow">on the wire</div>
+  <h2>What one packet of <code>"hello\n"</code> looks like</h2>
+  <p class="prose">Hatched fields are encrypted. Over a direct path the member-to-member packet is the UDP datagram. Through the relay, that same packet rides inside the member's session with the relay, so the relay unwraps its own layer and still holds ciphertext it cannot read.</p>
+  <div class="plate scroll">
+    <div class="stack">
+      <div class="cap">direct · one UDP datagram, at most 1200 bytes</div>
+      <div class="strip">
+        <div class="seg d"><b>3</b><small>type: data</small></div>
+        <div class="seg"><b>receiver</b><small>u32 session index</small></div>
+        <div class="seg"><b>counter</b><small>u64 · nonce, packet number</small></div>
+        <div class="seg enc grow"><b>frames…</b><small>ChaCha20-Poly1305, header as AD</small></div>
+        <div class="seg enc"><b>tag</b><small>16 B</small></div>
+      </div>
+      <div class="arrow-down">↓ decrypted with the session's keys</div>
+      <div class="strip">
+        <div class="seg grow"><b>stream</b> id=1 offset=0 len=10 <small>frame type 3</small></div>
+        <div class="seg"><b>ack</b> largest, ranges <small>type 2</small></div>
+        <div class="seg"><b>max_stream_data</b> <small>type 5</small></div>
+      </div>
+      <div class="arrow-down">↓ the first bytes of a new stream name its service</div>
+      <div class="strip">
+        <div class="seg"><b>4</b><small>len u8</small></div>
+        <div class="seg"><b>echo</b><small>service</small></div>
+        <div class="seg grow"><b>hello\n</b><small>application bytes</small></div>
+      </div>
+
+      <div class="cap" style="padding-top:22px">through the relay · one UDP datagram to the relay, at most 1400 bytes</div>
+      <div class="strip">
+        <div class="seg r"><b>3</b><small>data</small></div>
+        <div class="seg"><b>receiver</b><small>relay session</small></div>
+        <div class="seg"><b>counter</b><small>u64</small></div>
+        <div class="seg nest enc grow">
+          <div class="strip">
+            <div class="seg r"><b>8</b><small>datagram frame</small></div>
+            <div class="seg"><b>0x01</b><small>to</small></div>
+            <div class="seg"><b>desktop key</b><small>32 B</small></div>
+            <div class="seg enc grow d"><b>the member packet above</b><small>unchanged, still end to end encrypted</small></div>
+          </div>
+        </div>
+        <div class="seg enc"><b>tag</b><small>16 B</small></div>
+      </div>
+      <div class="arrow-down">↓ the relay opens its layer and sends desktop <code>0x02 ‖ from: laptop key ‖ packet</code> in desktop's relay session</div>
+    </div>
+  </div>
+  <p class="prose muted">Reliability is QUIC's in small: ranged acks, loss after 3 later packets or 9/8 RTT, NewReno from 10 packets, and 1 MiB per stream beyond what the reader consumed. Lost data is resent in new packets; a counter is never reused. The relay drops forwarded datagrams that don't fit its window, and the members' own reliability makes up for it.</p>
+</section>
+
+<!-- ============ REVOKE ============ -->
+<section id="revoke">
+  <div class="eyebrow">revocation</div>
+  <h2>Putting a machine out</h2>
+  <p class="prose">The revocation list is signed by the admin and numbered. The relay pushes it to everyone online, and members compare numbers in every <code>hello</code>, so the newest list reaches machines that haven't talked to the relay in a while.</p>
+  <div class="plate scroll"><svg class="diagram" id="seq-revoke"></svg></div>
+  <ol class="steps" id="steps-revoke"></ol>
+</section>
+
+<!-- ============ LAN / APPS ============ -->
+<section id="lan">
+  <div class="eyebrow">LAN and apps</div>
+  <h2>Found on the LAN without being seen; several apps on one machine</h2>
+  <div class="two">
+    <div class="card">
+      <h3>mDNS with blinded names</h3>
+      <p>Members announce <code>_collective._udp.local</code> under a tag that only other members can compute, from the LAN secret they received when they joined:</p>
+      <div class="formula">tag   = blake2s(key = lan_secret,
+          "collective mdns 1" ‖ epoch ‖ machine_key)[..8]
+epoch = unix_seconds / 900</div>
+      <p>A member computes the tags of the members it knows for the previous, current and next epoch and recognises them. Everyone else on the LAN sees 16 random hex digits that change every 15 minutes. A LAN answer becomes a direct candidate for two minutes, so two machines on one network can find each other with no relay at all.</p>
+    </div>
+    <div class="card">
+      <h3>One instance per app</h3>
+      <p>Each app is its own collective with its own admin. On one machine, <code>--app sync</code> or <code>Config::for_app("sync")</code> gives that app its own key, files under <code>apps/sync</code>, and port.</p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>instance</th><th>port</th><th>reaches</th></tr></thead>
+          <tbody>
+            <tr><td><code>sync</code> · desktop</td><td>last time, else any</td><td>sync's members</td></tr>
+            <tr><td><code>build</code> · desktop</td><td>last time, else any</td><td>build's members</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Every handshake binds the collective id into its prologue, so the two <code>desktop</code>s can't open a session to each other. One relay can serve both: <code>relay_init</code> names the collective by an 8-byte hint, not by its id.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ API ============ -->
+<section id="api">
+  <div class="eyebrow">the API</div>
+  <h2>What the application sees</h2>
+  <p class="prose">Everything above stays inside the node. The application starts it once, then deals only with names, services and streams.</p>
+<pre><span class="k">let</span> node = Node::start(Config::new(Dirs::default_dirs()?))?;  <span class="c">// online: registers, probes, maps, announces</span>
+
+<span class="c">// client side</span>
+<span class="k">let mut</span> s = node.connect(<span class="k">"desktop"</span>, <span class="k">"echo"</span>)?;   <span class="c">// a name or a key; blocks until the session is verified</span>
+s.write_all(b<span class="k">"hello\n"</span>)?;                       <span class="c">// Stream is Read + Write, &amp;Stream too (two threads)</span>
+s.finish();                                     <span class="c">// end our side · reset(code) abandons · close(t) waits for acks</span>
+
+<span class="c">// server side</span>
+<span class="k">let</span> inc = node.accept()?;                        <span class="c">// inc.peer {key, name} · inc.service · inc.stream</span>
+<span class="k">if</span> !allowed(&amp;inc.peer, &amp;inc.service) { inc.stream.reset(<span class="k">1</span>); }  <span class="c">// who may do what is the app's call</span>
+
+node.status()?;                                  <span class="c">// peers: online, path (udp / tcp / relay), rtt, streams</span></pre>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>command</th><th>what it is, in these terms</th></tr></thead>
+      <tbody>
+        <tr><td><code>collective run --serve ssh=127.0.0.1:22</code></td><td>a node that stays online and pipes every accepted <code>ssh</code> stream to local port 22</td></tr>
+        <tr><td><code>collective ping desktop</code></td><td>a node for as long as it runs; one session, and the path and RTT of each ping</td></tr>
+        <tr><td><code>collective forward 2222 desktop ssh</code></td><td>each TCP connection to local port 2222 becomes a <code>connect("desktop", "ssh")</code></td></tr>
+        <tr><td><code>collective nc desktop ssh</code></td><td>one stream on stdin and stdout; works as an SSH <code>ProxyCommand</code></td></tr>
+        <tr><td><code>collective members</code></td><td>the relay's directory: who is online, and where</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="prose muted"><code>ping</code>, <code>nc</code> and <code>forward</code> start this machine's node themselves, so use them instead of <code>run</code> on the same machine, not beside it.</p>
+</section>
+
+<footer>Drawn from README.md, PROTOCOL.md and GETTING_STARTED.md. Names, keys and addresses are examples.</footer>
+</div>
+
+<script>
+(function () {
+  const NS = 'http://www.w3.org/2000/svg';
+  function el(tag, attrs, text) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  const KINDS = ['relay', 'direct', 'local', 'admin', 'oob'];
+  const monoW = s => s.length * 7.25;
+  const sansW = s => s.length * 6.5;
+
+  function sequence(name, spec) {
+    const svg = document.getElementById('seq-' + name);
+    const list = document.getElementById('steps-' + name);
+    const W = spec.width || 960;
+    const gutter = 40, right = 12;
+    const span = (W - gutter - right) / spec.actors.length;
+    const ax = {};
+    spec.actors.forEach((a, i) => { ax[a.id] = gutter + span * i + span / 2; });
+
+    const defs = el('defs', {});
+    KINDS.forEach(k => {
+      const m = el('marker', { id: `${name}-${k}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' });
+      m.appendChild(el('path', { d: 'M0 0 L10 5 L0 10 z', class: 'f-' + k }));
+      defs.appendChild(m);
+    });
+    svg.appendChild(defs);
+
+    const top = 76;
+    let y = top + 6;
+    const rows = spec.steps.map(s => {
+      const lines = s.note || s.span ? [].concat(s.text) : null;
+      const h = lines ? 16 + lines.length * 17 : 52;
+      const r = { s, y, h, lines };
+      y += h;
+      return r;
+    });
+    const H = y + 14;
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.style.minWidth = Math.round(W * 0.8) + 'px';
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', spec.label);
+
+    const back = el('g', {}), lifes = el('g', {}), front = el('g', {});
+    svg.append(back, lifes, front);
+
+    spec.actors.forEach(a => {
+      const x = ax[a.id], bw = Math.min(span - 18, 170);
+      lifes.appendChild(el('line', { x1: x, x2: x, y1: 62, y2: H - 8, class: 'lifeline' }));
+      front.appendChild(el('rect', { x: x - bw / 2, y: 12, width: bw, height: 50, rx: 5, class: 'box' + (a.cls ? ' ' + a.cls : '') }));
+      front.appendChild(el('text', { x, y: 33, 'text-anchor': 'middle', class: 'tb' }, a.label));
+      front.appendChild(el('text', { x, y: 51, 'text-anchor': 'middle', class: 'ts' }, a.sub));
+    });
+
+    const clamp = (cx, w) => Math.max(gutter + w / 2 + 2, Math.min(W - right - w / 2 - 2, cx));
+
+    rows.forEach((r, i) => {
+      const s = r.s, k = s.k || 'relay';
+      const g = el('g', { class: 'row', 'data-i': i });
+      g.appendChild(el('rect', { x: 0, y: r.y, width: W, height: r.h, class: 'rowbg' }));
+      g.appendChild(el('text', { x: 14, y: r.y + r.h / 2 + 4, class: 'num' }, String(i + 1).padStart(2, '0')));
+
+      if (r.lines) {
+        let cx, bw;
+        const tw = Math.max(...r.lines.map(sansW)) + 24;
+        if (s.span) {
+          const a = ax[s.span[0]], b = ax[s.span[1]];
+          bw = Math.max(Math.abs(b - a) + 120, tw);
+          cx = (a + b) / 2;
+        } else {
+          bw = Math.min(Math.max(tw, 110), span - 10);
+          cx = ax[s.note];
+        }
+        cx = clamp(cx, bw);
+        const bh = r.lines.length * 17 + 8;
+        g.appendChild(el('rect', { x: cx - bw / 2, y: r.y + 4, width: bw, height: bh, rx: 4, class: 'notebox note-' + k }));
+        r.lines.forEach((ln, j) => g.appendChild(el('text', { x: cx, y: r.y + 21 + j * 17, 'text-anchor': 'middle', class: 't', style: 'font-size:12.5px' }, ln)));
+      } else {
+        const x1 = ax[s.from], x2full = ax[s.to];
+        const dir = Math.sign(x2full - x1);
+        const x2 = s.drop ? x1 + (x2full - x1) * 0.62 : x2full - dir * 4;
+        const ly = r.y + 29;
+        const attrs = { x1: x1 + dir * 3, y1: ly, x2, y2: ly, class: 'msg k-' + k };
+        if (!s.drop) attrs['marker-end'] = `url(#${name}-${k})`;
+        if (s.both) { attrs['marker-start'] = `url(#${name}-${k})`; attrs.x1 = x1 + dir * 4; }
+        g.appendChild(el('line', attrs));
+        if (s.via) g.appendChild(el('circle', { cx: ax[s.via], cy: ly, r: 4.5, class: 'ring' }));
+        if (s.drop) g.appendChild(el('text', { x: x2 + dir * 2, y: ly + 5, 'text-anchor': dir > 0 ? 'start' : 'end', class: 'xmark' }, '✕'));
+        const mid = (x1 + x2full) / 2;
+        g.appendChild(el('text', { x: clamp(mid, monoW(s.label)), y: r.y + 21, 'text-anchor': 'middle', class: 'tm halo' }, s.label));
+        if (s.detail) g.appendChild(el('text', { x: clamp(mid, sansW(s.detail)), y: r.y + 45, 'text-anchor': 'middle', class: 'ts halo' }, s.detail));
+      }
+      front.appendChild(g);
+    });
+
+    // explanations
+    rows.forEach((r, i) => {
+      const li = document.createElement('li');
+      li.dataset.i = i;
+      li.tabIndex = 0;
+      li.innerHTML = `<span class="n">${String(i + 1).padStart(2, '0')}</span><span>${r.s.why}</span>`;
+      list.appendChild(li);
+    });
+
+    function activate(i) {
+      svg.querySelectorAll('.row').forEach(g => g.classList.toggle('active', g.dataset.i == i));
+      list.querySelectorAll('li').forEach(li => li.classList.toggle('active', li.dataset.i == i));
+    }
+    svg.addEventListener('click', e => { const g = e.target.closest('.row'); if (g) activate(g.dataset.i); });
+    list.addEventListener('click', e => { const li = e.target.closest('li'); if (li) activate(li.dataset.i); });
+    list.addEventListener('focusin', e => { const li = e.target.closest('li'); if (li) activate(li.dataset.i); });
+  }
+
+  // ---------------- joining
+  sequence('join', {
+    label: 'Joining: invite, request, approval, welcome',
+    actors: [
+      { id: 'new', label: 'desktop', sub: 'new machine' },
+      { id: 'relay', label: 'relay', sub: 'serves the collective', cls: 'relaybox' },
+      { id: 'admin', label: 'laptop', sub: 'admin', cls: 'adminbox' },
+    ],
+    steps: [
+      { note: 'admin', k: 'admin', text: 'make a random 16-byte token',
+        why: '<code>collective invite --name desktop</code>. The token stays in the invite; the relay only ever learns its hash.' },
+      { from: 'admin', to: 'relay', label: 'admin {op: invite, token_hash, name}', detail: 'signed by admin.key · expires in 24 h',
+        why: 'Every admin operation is signed over this session’s handshake hash, so it can’t be replayed in another session. <code>--ttl HOURS</code> changes the expiry.' },
+      { from: 'admin', to: 'new', k: 'oob', label: 'cv1:<token · collective id · relay key>@relay:7700', detail: 'sent by chat, mail, or read out',
+        why: 'The invite carries what the new machine must trust: the relay key to pin and the collective id its handshake is bound to.' },
+      { from: 'new', to: 'relay', label: 'relay_init {hint} · Noise IK', detail: 'pins the relay key, bound to the collective',
+        why: '<code>collective join cv1:… --name desktop</code>. The 8-byte hint tells the relay which collective, without the id showing on the wire.' },
+      { from: 'new', to: 'relay', label: 'join {token, name}',
+        why: 'The relay checks the token against the hashes it was given.' },
+      { from: 'relay', to: 'new', label: 'join_pending', detail: 'the relay keeps the request: key and name',
+        why: 'The new machine prints its key and waits. If the session drops, it sends <code>join</code> again later.' },
+      { from: 'admin', to: 'relay', label: 'admin {op: pending}', detail: '→ desktop  f2luh-gdh5l-…',
+        why: '<code>collective pending</code>. The admin checks that the key matches the one printed on the new machine.' },
+      { note: 'admin', k: 'admin', text: ['sign the certificate: key + name', 'seal the LAN secret (Noise N)'],
+        why: '<strong>Only here does anyone become a member.</strong> The certificate binds the collective id, the machine key, the name and dates. The LAN secret is sealed so only the new machine can open it.' },
+      { from: 'admin', to: 'relay', label: 'admin {op: approve, cert, sealed}', detail: 'the invite is used up',
+        why: '<code>collective approve desktop</code>. The relay records the member; it never sees the LAN secret.' },
+      { from: 'relay', to: 'new', label: 'welcome {cert, sealed}',
+        why: 'Delivered at once, or the next time the machine sends <code>join</code>.' },
+      { note: 'new', k: 'local', text: ['check: our collective, our key', 'open the secret → member.json'],
+        why: '<code>joined the collective … as desktop</code>. From now on the machine is a member wherever it runs.' },
+    ],
+  });
+
+  // ---------------- starting
+  sequence('start', {
+    label: 'Starting a node: probes, port mapping, registration, directory, mDNS',
+    actors: [
+      { id: 'lan', label: 'LAN', sub: 'mDNS 224.0.0.251:5353' },
+      { id: 'node', label: 'laptop', sub: 'Node::start' },
+      { id: 'nat', label: 'router', sub: 'NAT, default gateway' },
+      { id: 'relay', label: 'relay', sub: 'UDP + TCP :7700', cls: 'relaybox' },
+    ],
+    steps: [
+      { note: 'node', k: 'local', text: ['read key, member.json, peers.json', 'bind UDP + TCP on 7701'],
+        why: 'Port 7701, or if busy the port of last time, else any. <code>peers.json</code> lets it try peers it remembers before the relay answers.' },
+      { from: 'node', to: 'relay', label: 'probe {nonce}', detail: 'UDP, to each relay address, v4 and v6',
+        why: 'At start and every 20 s, from the same socket the node uses for everything else.' },
+      { from: 'relay', to: 'node', label: 'probe_reply {address seen}', detail: '→ reflexive endpoint',
+        why: 'The public address and port the NAT maps this socket to. Hole punching relies on it.' },
+      { from: 'node', to: 'nat', k: 'local', label: 'map UDP 7701 for 2 h', detail: 'PCP, then NAT-PMP, then UPnP',
+        why: 'If the router agrees, that is a <code>mapped</code> endpoint other machines can reach without a punch. Renewed after 1 h; off with <code>--no-portmap</code>.' },
+      { from: 'node', to: 'relay', label: 'relay_init {hint} · Noise IK', detail: 'UDP; over TCP if no answer within 1 s',
+        why: 'The node keeps exactly one session with the relay, retrying from 1 s up to 30 s apart if it fails.' },
+      { from: 'node', to: 'relay', label: 'register {cert, endpoints}', detail: 'local · reflexive · mapped · advertised',
+        why: 'The relay checks the certificate and lists the node as online. If the same key registers from elsewhere, the newest wins and the old one gets <code>replaced</code> and stops.' },
+      { from: 'relay', to: 'node', label: 'registered {observed, crl}',
+        why: '<code>observed</code> confirms the reflexive address; <code>crl</code> is the number of the relay’s revocation list.' },
+      { from: 'node', to: 'relay', label: 'directory',
+        why: 'Only members may read the directory.' },
+      { from: 'relay', to: 'node', label: 'members [{cert, online, endpoints}]', detail: 'names resolve from these certificates',
+        why: 'This is how <code>connect("desktop", …)</code> later turns a name into a key and a list of endpoints to try.' },
+      { from: 'relay', to: 'node', label: 'push: member {…} · crl {…}', detail: 'when someone registers, moves, or leaves',
+        why: 'Pushes keep the directory current with no polling. A new revocation list arrives the same way.' },
+      { from: 'node', to: 'lan', k: 'direct', label: 'announce <tag>._collective._udp', detail: 'at start and every 15 min (new tag)',
+        why: 'An SRV record with the port, A and AAAA records with the addresses, TTL 120 s. See the LAN section for the tag.' },
+      { from: 'lan', to: 'node', k: 'direct', label: 'answers from members', detail: 'queried at start, then every 60 s',
+        why: 'A recognised tag becomes a LAN candidate for that member: two machines on one network find each other even without the relay.' },
+    ],
+  });
+
+  // ---------------- connecting
+  sequence('connect', {
+    width: 1040,
+    label: 'Connecting: handshake through the relay, hello, stream, hole punch, move to direct',
+    actors: [
+      { id: 'appA', label: 'app', sub: 'on laptop' },
+      { id: 'A', label: 'laptop', sub: 'node' },
+      { id: 'R', label: 'relay', sub: 'forwards', cls: 'relaybox' },
+      { id: 'B', label: 'desktop', sub: 'node' },
+      { id: 'appB', label: 'app', sub: 'on desktop' },
+    ],
+    steps: [
+      { from: 'appA', to: 'A', k: 'local', label: 'connect("desktop", "echo")',
+        why: 'A name or a key. The call returns a stream once the session is verified, or fails when the handshake gives up after 10 s.' },
+      { note: 'A', k: 'local', text: ['"desktop" → key f2luh-…', 'endpoints from directory, mDNS'],
+        why: 'The name comes from a certificate in the directory. A revoked key is refused here, before anything is sent.' },
+      { from: 'A', to: 'B', via: 'R', label: 'init · Noise IK message 1', detail: 'wrapped as 0x01 ‖ to ‖ packet',
+        why: '<strong>The init goes on every path at once</strong>: through the relay, and to each endpoint known for desktop. Resent after 1, 2 and 4 s.' },
+      { from: 'A', to: 'B', k: 'direct', drop: true, label: 'the same init, to each endpoint', detail: 'desktop’s NAT drops it',
+        why: 'Unsolicited packets don’t get through desktop’s NAT yet. On a LAN or to a mapped port this copy arrives first and the session starts direct.' },
+      { from: 'B', to: 'A', via: 'R', label: 'resp · Noise IK message 2', detail: 'answers the first copy, on its path',
+        why: 'Desktop ignores later copies of the same init. If both sides opened at once, only the side with the greater key answers.' },
+      { from: 'A', to: 'B', via: 'R', label: 'hello {cert, crl: 7, endpoints}',
+        why: 'The first message on control stream 0. It shows the certificate, the revocation list number, and every endpoint: Tailscale’s <em>call me maybe</em>.' },
+      { from: 'B', to: 'A', via: 'R', label: 'hello {cert, crl: 7, endpoints}',
+        why: 'The responder answered the init before knowing who it was, and drops the session if no valid certificate arrives within 5 s.' },
+      { span: ['A', 'B'], k: 'admin', text: ['each side checks the other’s certificate: signed by the collective,', 'for the handshake’s key, not expired, not revoked'],
+        why: 'Nothing but <code>hello</code> is accepted, and no stream opened, until this passes. If the lists differ, the side with the newer one sends it.' },
+      { from: 'A', to: 'appA', k: 'local', label: 'Ok(stream)',
+        why: '<code>connect</code> returns. The session is still on the relay; the application doesn’t need to know or wait.' },
+      { from: 'A', to: 'B', via: 'R', label: 'stream 1: [4]"echo" "hello\\n"',
+        why: 'The initiator opens odd stream ids. The first bytes name the service, then the application’s data follows in the same packet.' },
+      { from: 'B', to: 'appB', k: 'local', label: 'accept() → Incoming',
+        why: '<code>inc.peer</code> is laptop, name and key, as the certificate says. <code>inc.service</code> is <code>"echo"</code>. What laptop may do is the app’s decision.' },
+      { from: 'A', to: 'B', k: 'direct', drop: true, label: 'path_challenge → desktop reflexive', detail: 'opens laptop’s NAT · dropped by desktop’s',
+        why: '<strong>The hole punch.</strong> As soon as each side has the other’s endpoints, it challenges all of them. Laptop’s outgoing packet makes its NAT expect answers from that address.' },
+      { from: 'B', to: 'A', k: 'direct', label: 'path_challenge → laptop reflexive', detail: 'gets in: laptop’s NAT is now open to it',
+        why: 'Desktop does the same at the same time. Its packet opens desktop’s NAT, and finds laptop’s NAT already open.' },
+      { from: 'A', to: 'B', k: 'direct', label: 'path_response + path_challenge back', detail: 'gets in: desktop’s NAT is open too',
+        why: 'A challenge that arrives on a path not trusted yet gets a challenge back on that path, so the way back is checked at once instead of at the next round.' },
+      { from: 'B', to: 'A', k: 'direct', label: 'path_response', detail: 'works both ways · RTT measured',
+        why: 'The path is trusted for 6.5 s after each answer, and challenged every 3 s while in use.' },
+      { span: ['A', 'B'], k: 'direct', text: ['the session moves to direct UDP: same session, same streams,', 'about 3 s after it started'],
+        why: 'Packets are found by receiver index, not by address, so nothing is renegotiated. The RTT estimate and congestion window start again on the new path.' },
+      { from: 'A', to: 'B', k: 'direct', both: true, label: 'stream data, acks', detail: 'relay no longer involved',
+        why: 'If the direct path stops answering for 6.5 s, the session falls back to TCP or the relay, and moves back when it can.' },
+    ],
+  });
+
+  // ---------------- revocation
+  sequence('revoke', {
+    width: 1000,
+    label: 'Revocation: signed list pushed by the relay and exchanged between members',
+    actors: [
+      { id: 'admin', label: 'laptop', sub: 'admin', cls: 'adminbox' },
+      { id: 'relay', label: 'relay', sub: '', cls: 'relaybox' },
+      { id: 'desk', label: 'desktop', sub: 'online' },
+      { id: 'nas', label: 'nas', sub: 'was offline' },
+      { id: 'old', label: 'old-pc', sub: 'being revoked' },
+    ],
+    steps: [
+      { note: 'admin', k: 'admin', text: ['list 8 = list 7 + old-pc', 'signed by admin.key'],
+        why: '<code>collective revoke old-pc</code>. The list itself is signed, so anyone can check it, wherever it came from.' },
+      { from: 'admin', to: 'relay', label: 'admin {op: revoke, crl}',
+        why: 'The relay keeps the list with the highest number.' },
+      { from: 'relay', to: 'old', label: 'session closed', detail: 'no more forwarding, no directory',
+        why: 'The relay ends the revoked machine’s session. A machine that finds itself on the list stops.' },
+      { from: 'relay', to: 'desk', label: 'push crl {8}',
+        why: 'Every member online at the relay gets the new list straight away.' },
+      { note: 'desk', k: 'local', text: ['cuts sessions with old-pc'],
+        why: 'Including direct sessions the relay never saw.' },
+      { from: 'nas', to: 'desk', k: 'direct', label: 'hello {crl: 7}', detail: 'nas missed the push',
+        why: 'nas reconnects to desktop over the LAN. Its <code>hello</code> says it holds list 7.' },
+      { from: 'desk', to: 'nas', k: 'direct', label: 'hello {crl: 8} · crl {…}',
+        why: 'Desktop holds the newer list, so it sends it. nas checks the signature and adopts it.' },
+      { from: 'old', to: 'nas', k: 'direct', drop: true, label: 'init + hello {cert}', detail: 'refused: the key is on list 8',
+        why: 'old-pc’s certificate is still validly signed, but its key is listed. Every member refuses it, with or without the relay.' },
+    ],
+  });
+
+  // ---------------- timers (log scale)
+  (function timers() {
+    const svg = document.getElementById("timers-chart");
+    const W = 960, labelX = 16, x0 = 360, x1 = 930;
+    const lo = Math.log(0.8), hi = Math.log(150);
+    const X = v => x0 + (Math.log(v) - lo) / (hi - lo) * (x1 - x0);
+    const groups = [
+      ['connecting', [
+        ['handshake sent again', [1, 2, 4], 'relay'],
+        ['handshake given up', [10], 'relay'],
+        ['relay over TCP if UDP is silent', [1], 'relay'],
+        ['responder needs a valid certificate', [5], 'admin'],
+      ]],
+      ['finding and keeping a path', [
+        ['direct TCP after UDP challenges fail', [2], 'direct'],
+        ['challenge the path in use', [3], 'direct'],
+        ['a path stays trusted after its answer', [6.5], 'direct'],
+        ['challenge every endpoint, probe the relay', [20], 'direct'],
+        ['mDNS query', [60], 'direct'],
+      ]],
+      ['a session’s life', [
+        ['keepalive ping after nothing sent', [10], 'local'],
+        ['dead after nothing received', [30], 'local'],
+        ['“in use” after the last data', [45], 'local'],
+        ['closed when unused', [120], 'local'],
+      ]],
+    ];
+    const rowH = 26, headH = 30;
+    let y = 34;
+    const items = [];
+    groups.forEach(([g, rows]) => { items.push({ head: g, y }); y += headH; rows.forEach(r => { items.push({ r, y }); y += rowH; }); y += 6; });
+    const H = y + 30;
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-label', 'Timers on a log scale from 1 to 120 seconds');
+    const ticks = [1, 2, 5, 10, 20, 30, 60, 120];
+    ticks.forEach(t => {
+      svg.appendChild(el('line', { x1: X(t), x2: X(t), y1: 22, y2: H - 26, class: 'grid' }));
+      svg.appendChild(el('text', { x: X(t), y: 16, 'text-anchor': 'middle', class: 'tms' }, t + ' s'));
+      svg.appendChild(el('text', { x: X(t), y: H - 10, 'text-anchor': 'middle', class: 'tms' }, t + ' s'));
+    });
+    items.forEach(it => {
+      if (it.head) {
+        svg.appendChild(el('text', { x: labelX, y: it.y + 20, class: 'tb', style: 'font-size:14px' }, it.head));
+        return;
+      }
+      const [label, vals, k] = it.r;
+      const cy = it.y + 13;
+      svg.appendChild(el('text', { x: labelX, y: cy + 4, class: 't' }, label));
+      svg.appendChild(el('line', { x1: x0 - 8, x2: X(Math.max(...vals)), y1: cy, y2: cy, class: 'k-' + k, style: 'stroke-width:1;opacity:.45' }));
+      vals.forEach(v => {
+        svg.appendChild(el('circle', { cx: X(v), cy, r: 5.5, class: 'dot f-' + k }));
+      });
+      const last = Math.max(...vals);
+      svg.appendChild(el('text', { x: X(last) + 11, y: cy + 4, class: 'tm halo' }, vals.map(v => v + ' s').join(', ')));
+    });
+  })();
+})();
+</script>
+</body>
+</html>

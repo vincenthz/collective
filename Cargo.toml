@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/collective", "crates/collective-node", "crates/collective-relay"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+collective = { path = "crates/collective" }
+collective-node = { path = "crates/collective-node" }
+collective-relay = { path = "crates/collective-relay" }
+# blake2s: relay hints, invite token hashes, admin list hashes
+cryptoxide = { version = "0.6.8", default-features = false, features = ["blake2"] }
+# Noise IK / N, X25519, Ed25519
+hiss = "0.4.2"
+libc = "0.2.191"
+mio = { version = "1.1", features = ["os-poll", "net"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+socket2 = { version = "0.6", features = ["all"] }
+# Windows: interfaces, the default route, file ACLs, UDP resets (mio's version)
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+lto = "thin"

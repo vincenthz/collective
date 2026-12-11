@@ -14,7 +14,7 @@ collective-relay = { path = "crates/collective-relay" }
 # blake2s: relay hints, invite token hashes, admin list hashes
 cryptoxide = { version = "0.6.8", default-features = false, features = ["blake2"] }
 # Noise IK / N, X25519, Ed25519
-hiss = "0.4.2"
+hiss = "0.5.4"
 libc = "0.2.191"
 mio = { version = "1.1", features = ["os-poll", "net"] }
 getrandom = { version = "0.4", features = ["sys_rng"] }

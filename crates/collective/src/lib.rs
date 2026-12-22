@@ -26,6 +26,7 @@ pub mod cert;
 pub mod codec;
 pub mod control;
 pub mod core;
+pub mod ed448;
 pub mod error;
 pub mod keys;
 pub mod msgpack;
@@ -39,4 +40,6 @@ pub mod wire;
 
 pub use cert::{Cert, Crl, Invite, Membership, RelayAddr};
 pub use error::{Error, Result};
-pub use keys::{AdminKey, CollectiveId, Identity, PublicKey};
+pub use keys::{
+    AdminId, AdminKey, AdminPublicKey, CollectiveId, Identity, KeyId, PublicKey, Suite,
+};

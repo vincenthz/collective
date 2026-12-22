@@ -37,12 +37,18 @@ On the relay's machine:
 
 ```sh
 relay$ collective-relay keygen
-dgf2c-giw4t-4zyau-jw72h-kfvqi-7pjkt-rwvbc-l5vml-dacmi-mf4ly-pq
+classic25519  dgf2c-giw4t-4zyau-jw72h-kfvqi-7pjkt-rwvbc-l5vml-dacmi-mf4ly-pq
+classic448    ...
+pq768         ...
+pq1024        ...
 ```
 
-This is the relay's public key. Members use it together with the relay's
-address, written `KEY@HOST:PORT`. `collective-relay pubkey` prints it
-again.
+One relay seed derives keys for all four suites (`classic25519`,
+`classic448`, `pq768`, `pq1024`) and serves them all on the same port.
+Members use the 32-byte key ID for their suite together with the relay's
+address, written `KEY@HOST:PORT`. `collective-relay pubkey` prints the
+default (`classic25519`) ID, `--suite SUITE` prints one suite, and
+`--all` prints all four.
 
 Keys and ids are long, but they can be typed back without the dashes, in
 any case.
@@ -58,10 +64,12 @@ laptop$ echo found dgf2c-giw4t-...-pq@relay.example.org:7700 laptop
 collective 2h6ck-hrbm4-...-rq: the relay serves it with `collective-relay add 2h6ck-hrbm4-...-rq`
 ```
 
-The printed id is the collective's id (the founder's public key). Keep
-`admin.key` safe: whoever holds it is an admin. An application calls
-`AdminKey::generate`, and `Admin::own_client` or `Cert::sign` for its own
-client.
+The printed id is the collective's id (the founder's 32-byte admin id).
+Set `COLLECTIVE_SUITE` (`classic25519`, `classic448`, `pq768`, or
+`pq1024`) to choose a suite when founding; invited members automatically
+use the suite encoded in their invite. Keep `admin.key` safe: whoever
+holds it is an admin. An application calls `AdminKey::generate`, and
+`Admin::own_client` or `Cert::sign` for its own client.
 
 ## 4. Start the relay
 

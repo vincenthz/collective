@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use crate::keys::PublicKey;
+use crate::keys::KeyId;
 use crate::noise::{Keys, TAG};
 use crate::random::Random;
 use crate::ranges::Ranges;
@@ -19,6 +19,10 @@ use crate::wire::{self, Ack, DATA_HEADER, Frame, PathAddr};
 pub const CONTROL: u64 = 0;
 /// Streams a peer may have open at once
 const MAX_PEER_STREAMS: usize = 1024;
+/// Maximum tracked direct paths per session
+const MAX_PATHS: usize = 64;
+/// Maximum queued path responses
+const MAX_RESPONSES: usize = 64;
 /// Packet numbers this far behind the highest are refused (replays)
 const REPLAY_WINDOW: u64 = 4096;
 const MAX_ACK_RANGES: usize = 32;
@@ -153,7 +157,7 @@ pub enum StreamError {
 }
 
 pub struct Session {
-    pub peer: PublicKey,
+    pub peer: KeyId,
     pub initiator: bool,
     pub local_index: u32,
     pub remote_index: u32,
@@ -222,7 +226,7 @@ impl Session {
     /// (between members) looks for and moves to the best path.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        peer: PublicKey,
+        peer: KeyId,
         initiator: bool,
         local_index: u32,
         remote_index: u32,
@@ -331,7 +335,12 @@ impl Session {
 
     /// A data packet for this session, from `from`
     pub fn handle(&mut self, now: Instant, from: PathAddr, counter: u64, header: &[u8], ct: &[u8]) {
-        if self.closed.is_some() || counter < self.recv_floor || self.received.contains(counter) {
+        if self.closed.is_some()
+            || counter == u64::MAX
+            || counter < self.recv_floor
+            || self.received.contains(counter)
+            || ct.len() > self.max_packet
+        {
             return;
         }
         let mut plain = vec![0; ct.len()];
@@ -438,9 +447,11 @@ impl Session {
                 if !self.probing {
                     return;
                 }
-                self.responses.push_back((from, data));
+                if self.responses.len() < MAX_RESPONSES {
+                    self.responses.push_back((from, data));
+                }
                 if from.is_direct() {
-                    if !self.paths.iter().any(|p| p.addr == from) {
+                    if !self.paths.iter().any(|p| p.addr == from) && self.paths.len() < MAX_PATHS {
                         self.add_path(from, Origin::PeerReflexive, now);
                         self.events.push_back(Event::PathSeen(from));
                     }
@@ -469,7 +480,6 @@ impl Session {
         if id >= self.next_stream && id % 2 == self.next_stream % 2 {
             return false;
         }
-        self.peer_streams_seen.insert(id);
         let open = self
             .streams
             .keys()
@@ -479,6 +489,7 @@ impl Session {
             self.queued.push_back(Queued::Stop { id, code: 1 });
             return false;
         }
+        self.peer_streams_seen.insert(id);
         self.streams.insert(id, Stream::new());
         self.opened.push_back(id);
         self.events.push_back(Event::StreamOpened(id));
@@ -584,6 +595,9 @@ impl Session {
     // ---- paths
 
     fn add_path(&mut self, addr: PathAddr, origin: Origin, now: Instant) {
+        if self.paths.len() >= MAX_PATHS {
+            return;
+        }
         self.paths.push(Path {
             addr,
             origin,
@@ -900,14 +914,17 @@ impl Session {
             return None;
         }
         // what is queued goes before the close (for a second at most)
+        let pending_send = !self.queued.is_empty()
+            || !self.sent.is_empty()
+            || self.streams.values().any(|s| s.send.wants_send());
         let draining = self.close.is_some()
             && self
                 .close_at
                 .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
-            && (!self.queued.is_empty() || self.streams.values().any(|s| s.send.wants_send()));
+            && pending_send;
         if self.close.is_some() && self.close_at.is_none() {
             self.close_at = Some(now);
-            if !self.queued.is_empty() || self.streams.values().any(|s| s.send.wants_send()) {
+            if pending_send {
                 return self.poll_transmit(now);
             }
         }
@@ -1292,19 +1309,20 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{AdminKey, Identity};
-    use crate::noise::{self, Initiating, Kind};
+    use crate::keys::{AdminKey, Identity, Suite};
+    use crate::noise::{self, Kind, PeerInitiator};
 
     fn pair(probing: bool) -> (Session, Session, Instant) {
-        let a = Identity::generate(crate::random::os());
-        let b = Identity::generate(crate::random::os());
-        let p = noise::prologue(Kind::Peer, &AdminKey::generate(crate::random::os()).collective());
-        let (m1, mut init) = Initiating::start(&a, &b.public, &p, crate::random::os()).unwrap();
-        let (_, m2, kb) = noise::respond(&b, &p, &m1, crate::random::os()).unwrap();
+        let a = Identity::generate(Suite::Classic25519, crate::random::os());
+        let b = Identity::generate(Suite::Classic25519, crate::random::os());
+        let c = AdminKey::generate(Suite::Classic25519, crate::random::os()).collective();
+        let p = noise::prologue(Kind::Peer, Suite::Classic25519, &c);
+        let (m1, mut init) = PeerInitiator::start(&a, &b.public, &p, crate::random::os()).unwrap();
+        let (_, m2, kb) = noise::peer_respond(&b, &p, &m1, crate::random::os()).unwrap();
         let ka = init.finish(&m2).unwrap();
         let now = Instant::now();
         let sa = Session::new(
-            b.public,
+            b.id,
             true,
             1,
             2,
@@ -1316,7 +1334,7 @@ mod tests {
             Random::new(crate::random::os()),
         );
         let sb = Session::new(
-            a.public,
+            a.id,
             false,
             2,
             1,

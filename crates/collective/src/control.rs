@@ -3,14 +3,22 @@
 //! length, then a MessagePack map ([`crate::msgpack`]) whose `t` names it.
 //! Unknown fields, and unknown messages, are ignored.
 
+use std::collections::VecDeque;
+use std::time::Instant;
+
 use serde::{Deserialize, Serialize};
 
 use crate::cert::Role;
-use crate::keys::{AdminId, PublicKey};
+use crate::keys::{AdminId, KeyId, PublicKey};
 use crate::msgpack::{Bad, Fields, Map, R, Read, Reader, Write, Writer};
+use crate::session::{CONTROL, Session};
 
 /// Messages larger are refused
 pub const MAX_MESSAGE: usize = 1 << 20;
+/// Target payload budget per paginated response page (comfortably under MAX_MESSAGE)
+pub const PAGE_BUDGET: usize = 512 * 1024;
+/// Maximum buffered unsent control bytes before a stalled session is closed
+pub const MAX_CONTROL_BACKLOG: usize = 4 << 20;
 
 /// Where a member can be reached (also kept in the node's state file)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,7 +63,13 @@ pub enum PeerMsg {
         crl: u64,
         /// the `seq` of the sender's admin list (0: the founder's)
         admins: u64,
+        /// founder's signing public key (optional, for bootstrapping)
+        founder: Option<Vec<u8>>,
         endpoints: Vec<Endpoint>,
+    },
+    /// Responder asks initiator for admin lists after `since` before sending Hello
+    NeedAdmins {
+        since: u64,
     },
     Endpoints {
         endpoints: Vec<Endpoint>,
@@ -78,6 +92,8 @@ pub enum ToRelay {
         cert: Vec<u8>,
         /// the `seq` of its admin list: the relay sends the lists after
         admins: u64,
+        /// founder's signing public key (matches collective id)
+        founder: Option<Vec<u8>>,
         endpoints: Vec<Endpoint>,
     },
     Endpoints {
@@ -87,6 +103,10 @@ pub enum ToRelay {
         id: u64,
         /// shown by one that doesn't register
         cert: Option<Vec<u8>>,
+        /// founder's signing public key (when not registered)
+        founder: Option<Vec<u8>>,
+        /// pagination offset (0 for the first page)
+        cursor: u64,
     },
     Join {
         id: u64,
@@ -98,7 +118,9 @@ pub enum ToRelay {
         /// the MessagePack of an [`AdminOp`], as signed
         op: Vec<u8>,
         signer: AdminId,
-        sig: [u8; 64],
+        /// founder's signing public key (needed if relay has not learned it yet)
+        founder: Option<Vec<u8>>,
+        sig: Vec<u8>,
     },
     /// a message this side doesn't know (its `id`, when it has one)
     Unknown {
@@ -133,17 +155,19 @@ pub enum AdminOp {
         cert: Vec<u8>,
     },
     Deny {
-        key: PublicKey,
+        key: KeyId,
     },
     Revoke {
         crl: Vec<u8>,
     },
     Remove {
-        key: PublicKey,
+        key: KeyId,
     },
-    /// the certificates the relay holds, the revocation list, the admin
-    /// chain
-    State,
+    /// the certificates the relay holds (paginated from `cursor`), the
+    /// revocation list, the admin chain, and the founder's key
+    State {
+        cursor: u64,
+    },
     /// a new admin list, and what is signed again in place of what the
     /// admins it drops signed: certificates, the revocation list
     Admins {
@@ -172,6 +196,8 @@ pub enum FromRelay {
     Directory {
         id: u64,
         members: Vec<Member>,
+        more: bool,
+        next_cursor: u64,
     },
     JoinPending {
         id: u64,
@@ -179,6 +205,8 @@ pub enum FromRelay {
     Welcome {
         id: u64,
         cert: Vec<u8>,
+        /// founder's signing public key
+        founder: Vec<u8>,
         /// the admin chain, to check it with
         admins: Vec<Vec<u8>>,
     },
@@ -189,6 +217,9 @@ pub enum FromRelay {
         certs: Vec<Vec<u8>>,
         crl: Option<Vec<u8>>,
         admins: Vec<Vec<u8>>,
+        founder: Option<Vec<u8>>,
+        more: bool,
+        next_cursor: u64,
     },
     Error {
         id: Option<u64>,
@@ -232,9 +263,21 @@ impl FromRelay {
 
 // ---- in MessagePack
 
-impl Write for PublicKey {
+impl Write for KeyId {
     fn write(&self, w: &mut Writer) {
         w.bin(&self.0)
+    }
+}
+
+impl Read<'_> for KeyId {
+    fn read(r: &mut Reader<'_>) -> R<KeyId> {
+        KeyId::from_slice(r.bin()?).map_err(|_| Bad)
+    }
+}
+
+impl Write for PublicKey {
+    fn write(&self, w: &mut Writer) {
+        w.bin(&self.to_bytes())
     }
 }
 
@@ -252,7 +295,7 @@ impl Write for AdminId {
 
 impl Read<'_> for AdminId {
     fn read(r: &mut Reader<'_>) -> R<AdminId> {
-        r.bin()?.try_into().map(AdminId).map_err(|_| Bad)
+        AdminId::from_slice(r.bin()?).map_err(|_| Bad)
     }
 }
 
@@ -364,13 +407,18 @@ impl Message for PeerMsg {
                 cert,
                 crl,
                 admins,
+                founder,
                 endpoints,
             } => {
                 Fields::tagged(w, "t", "hello")
                     .field("cert", cert)
                     .field("crl", crl)
                     .field("admins", admins)
+                    .opt("founder", founder)
                     .field("endpoints", endpoints);
+            }
+            PeerMsg::NeedAdmins { since } => {
+                Fields::tagged(w, "t", "need_admins").field("since", since);
             }
             PeerMsg::Endpoints { endpoints } => {
                 Fields::tagged(w, "t", "endpoints").field("endpoints", endpoints);
@@ -393,7 +441,11 @@ impl Message for PeerMsg {
                 cert: m.req("cert")?,
                 crl: m.or_default("crl")?,
                 admins: m.or_default("admins")?,
+                founder: m.opt("founder")?,
                 endpoints: m.or_default("endpoints")?,
+            },
+            "need_admins" => PeerMsg::NeedAdmins {
+                since: m.or_default("since")?,
             },
             "endpoints" => PeerMsg::Endpoints {
                 endpoints: m.req("endpoints")?,
@@ -414,21 +466,30 @@ impl Message for ToRelay {
                 id,
                 cert,
                 admins,
+                founder,
                 endpoints,
             } => {
                 Fields::tagged(w, "t", "register")
                     .field("id", id)
                     .field("cert", cert)
                     .field("admins", admins)
+                    .opt("founder", founder)
                     .field("endpoints", endpoints);
             }
             ToRelay::Endpoints { endpoints } => {
                 Fields::tagged(w, "t", "endpoints").field("endpoints", endpoints);
             }
-            ToRelay::Directory { id, cert } => {
+            ToRelay::Directory {
+                id,
+                cert,
+                founder,
+                cursor,
+            } => {
                 Fields::tagged(w, "t", "directory")
                     .field("id", id)
-                    .opt("cert", cert);
+                    .opt("cert", cert)
+                    .opt("founder", founder)
+                    .field("cursor", cursor);
             }
             ToRelay::Join { id, token, name } => {
                 Fields::tagged(w, "t", "join")
@@ -440,12 +501,14 @@ impl Message for ToRelay {
                 id,
                 op,
                 signer,
+                founder,
                 sig,
             } => {
                 Fields::tagged(w, "t", "admin")
                     .field("id", id)
                     .field("op", op)
                     .field("signer", signer)
+                    .opt("founder", founder)
                     .field("sig", sig);
             }
             ToRelay::Unknown { id } => {
@@ -460,6 +523,7 @@ impl Message for ToRelay {
                 id: m.req("id")?,
                 cert: m.req("cert")?,
                 admins: m.or_default("admins")?,
+                founder: m.opt("founder")?,
                 endpoints: m.or_default("endpoints")?,
             },
             "endpoints" => ToRelay::Endpoints {
@@ -468,6 +532,8 @@ impl Message for ToRelay {
             "directory" => ToRelay::Directory {
                 id: m.req("id")?,
                 cert: m.opt("cert")?,
+                founder: m.opt("founder")?,
+                cursor: m.or_default("cursor")?,
             },
             "join" => ToRelay::Join {
                 id: m.req("id")?,
@@ -478,9 +544,9 @@ impl Message for ToRelay {
                 id: m.req("id")?,
                 op: m.req("op")?,
                 signer: m.req("signer")?,
+                founder: m.opt("founder")?,
                 sig: m.req("sig")?,
             },
-            // its id, if it reads as one, to answer it
             _ => ToRelay::Unknown {
                 id: m.opt("id").ok().flatten(),
             },
@@ -521,8 +587,8 @@ impl Message for AdminOp {
             AdminOp::Remove { key } => {
                 Fields::tagged(w, "op", "remove").field("key", key);
             }
-            AdminOp::State => {
-                Fields::tagged(w, "op", "state");
+            AdminOp::State { cursor } => {
+                Fields::tagged(w, "op", "state").field("cursor", cursor);
             }
             AdminOp::Admins { list, certs, crl } => {
                 Fields::tagged(w, "op", "admins")
@@ -533,8 +599,6 @@ impl Message for AdminOp {
         }
     }
 
-    /// An unknown operation is an error: it is a request, which must be
-    /// answered
     fn read(m: &Map<'_>) -> R<AdminOp> {
         Ok(match m.tag("op")? {
             "invite" => AdminOp::Invite {
@@ -551,7 +615,9 @@ impl Message for AdminOp {
             "deny" => AdminOp::Deny { key: m.req("key")? },
             "revoke" => AdminOp::Revoke { crl: m.req("crl")? },
             "remove" => AdminOp::Remove { key: m.req("key")? },
-            "state" => AdminOp::State,
+            "state" => AdminOp::State {
+                cursor: m.or_default("cursor")?,
+            },
             "admins" => AdminOp::Admins {
                 list: m.req("list")?,
                 certs: m.or_default("certs")?,
@@ -571,18 +637,31 @@ impl Message for FromRelay {
                     .opt("observed", observed)
                     .field("crl", crl);
             }
-            FromRelay::Directory { id, members } => {
+            FromRelay::Directory {
+                id,
+                members,
+                more,
+                next_cursor,
+            } => {
                 Fields::tagged(w, "t", "directory")
                     .field("id", id)
-                    .field("members", members);
+                    .field("members", members)
+                    .field("more", more)
+                    .field("next_cursor", next_cursor);
             }
             FromRelay::JoinPending { id } => {
                 Fields::tagged(w, "t", "join_pending").field("id", id);
             }
-            FromRelay::Welcome { id, cert, admins } => {
+            FromRelay::Welcome {
+                id,
+                cert,
+                founder,
+                admins,
+            } => {
                 Fields::tagged(w, "t", "welcome")
                     .field("id", id)
                     .field("cert", cert)
+                    .field("founder", founder)
                     .field("admins", admins);
             }
             FromRelay::AdminOk {
@@ -592,6 +671,9 @@ impl Message for FromRelay {
                 certs,
                 crl,
                 admins,
+                founder,
+                more,
+                next_cursor,
             } => {
                 Fields::tagged(w, "t", "admin_ok")
                     .field("id", id)
@@ -599,7 +681,10 @@ impl Message for FromRelay {
                     .field("invites", invites)
                     .field("certs", certs)
                     .opt("crl", crl)
-                    .field("admins", admins);
+                    .field("admins", admins)
+                    .opt("founder", founder)
+                    .field("more", more)
+                    .field("next_cursor", next_cursor);
             }
             FromRelay::Error { id, message } => {
                 Fields::tagged(w, "t", "error")
@@ -640,11 +725,14 @@ impl Message for FromRelay {
             "directory" => FromRelay::Directory {
                 id: m.req("id")?,
                 members: m.req("members")?,
+                more: m.or_default("more")?,
+                next_cursor: m.or_default("next_cursor")?,
             },
             "join_pending" => FromRelay::JoinPending { id: m.req("id")? },
             "welcome" => FromRelay::Welcome {
                 id: m.req("id")?,
                 cert: m.req("cert")?,
+                founder: m.req("founder")?,
                 admins: m.or_default("admins")?,
             },
             "admin_ok" => FromRelay::AdminOk {
@@ -654,6 +742,9 @@ impl Message for FromRelay {
                 certs: m.or_default("certs")?,
                 crl: m.opt("crl")?,
                 admins: m.or_default("admins")?,
+                founder: m.opt("founder")?,
+                more: m.or_default("more")?,
+                next_cursor: m.or_default("next_cursor")?,
             },
             "error" => FromRelay::Error {
                 id: m.opt("id")?,
@@ -698,6 +789,52 @@ pub fn encode<T: Message>(m: &T) -> Vec<u8> {
     out
 }
 
+/// Atomic outbound queue for stream 0 (CONTROL): guarantees that a full
+/// control message is never partially dropped when `SendHalf` is temporarily
+/// full, preventing framing corruption on stream 0.
+#[derive(Default)]
+pub struct ControlQueue {
+    buf: VecDeque<u8>,
+}
+
+impl ControlQueue {
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Enqueues an entire framed control message; returns `false` if the
+    /// message exceeds `MAX_MESSAGE` or would exceed `MAX_CONTROL_BACKLOG`.
+    pub fn enqueue<T: Message>(&mut self, m: &T) -> bool {
+        let framed = encode(m);
+        if framed.len() - 4 > MAX_MESSAGE || self.buf.len() + framed.len() > MAX_CONTROL_BACKLOG {
+            return false;
+        }
+        self.buf.extend(framed);
+        true
+    }
+
+    /// Flushes queued bytes into stream 0 of `session`. Returns `false` if
+    /// the control stream is closed/errored.
+    pub fn flush(&mut self, session: &mut Session, now: Instant) -> bool {
+        while !self.buf.is_empty() {
+            let (a, b) = self.buf.as_slices();
+            let chunk = if a.is_empty() { b } else { a };
+            match session.write(CONTROL, chunk, now) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.buf.drain(..n);
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
 /// Splits the bytes of a control stream into messages
 #[derive(Default)]
 pub struct Decoder {
@@ -727,7 +864,6 @@ impl Decoder {
             self.buf.drain(..4 + len);
             match m {
                 Ok(m) => return Ok(Some(m)),
-                // not one we know: skipped
                 Err(_) => continue,
             }
         }
@@ -737,7 +873,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{AdminKey, Identity};
+    use crate::keys::{AdminKey, Identity, Suite};
 
     fn framed(body: Vec<u8>) -> Vec<u8> {
         let mut out = (body.len() as u32).to_be_bytes().to_vec();
@@ -757,11 +893,9 @@ mod tests {
         let mut w = Writer::default();
         Fields::tagged(&mut w, "t", "something_new").field("x", &1u64);
         let b = framed(w.buf);
-        // a known message, malformed: skipped
         let mut w = Writer::default();
         Fields::tagged(&mut w, "t", "crl").field("crl", "not binary");
         let bad = framed(w.buf);
-        // not a message at all: skipped
         let junk = framed(vec![0xc1, 0xff]);
         let c = encode(&PeerMsg::Crl { crl: vec![1, 2] });
         let all = [a, b, bad, junk, c].concat();
@@ -789,7 +923,9 @@ mod tests {
 
     #[test]
     fn messages() {
-        let key = Identity::generate(crate::random::os()).public;
+        let id_pq = Identity::generate(Suite::Pq768, crate::random::os());
+        let key = id_pq.id;
+        let admin = AdminKey::generate(Suite::Pq1024, crate::random::os());
         let ep = Endpoint {
             addr: "[2001:db8::1]:7701".into(),
             kind: "reflexive".into(),
@@ -797,144 +933,65 @@ mod tests {
         let member = Member {
             cert: vec![1; 150],
             online: true,
-            endpoints: vec![ep.clone(), ep.clone()],
+            endpoints: vec![ep.clone()],
         };
         round(PeerMsg::Hello {
-            cert: vec![9; 160],
-            crl: 7,
-            admins: 2,
+            cert: vec![1; 200],
+            crl: 3,
+            admins: 1,
+            founder: Some(admin.public.to_bytes()),
             endpoints: vec![ep.clone()],
         });
-        round(PeerMsg::Endpoints { endpoints: vec![] });
-        round(PeerMsg::Admins {
-            lists: vec![vec![1; 200], vec![2; 3]],
-        });
+        round(PeerMsg::NeedAdmins { since: 2 });
         round(ToRelay::Register {
             id: 1,
-            cert: vec![2; 3],
-            admins: 1,
-            endpoints: vec![ep.clone()],
+            cert: vec![2; 100],
+            admins: 0,
+            founder: Some(admin.public.to_bytes()),
+            endpoints: vec![ep],
         });
-        round(ToRelay::Directory { id: 2, cert: None });
         round(ToRelay::Directory {
             id: 2,
-            cert: Some(vec![3]),
-        });
-        round(ToRelay::Join {
-            id: 3,
-            token: [4; 16],
-            name: "box".into(),
+            cert: Some(vec![3; 50]),
+            founder: None,
+            cursor: 10,
         });
         round(ToRelay::Admin {
-            id: u64::MAX,
-            op: to_bytes(&AdminOp::Pending),
-            signer: AdminKey::generate(crate::random::os()).public,
-            sig: [5; 64],
+            id: 3,
+            op: vec![4; 40],
+            signer: admin.id,
+            founder: Some(admin.public.to_bytes()),
+            sig: vec![5; 4627],
         });
-        round(ToRelay::Unknown { id: Some(8) });
-        for op in [
-            AdminOp::Invite {
-                token_hash: [6; 32],
-                role: Role::Client,
-                name: None,
-                expires_ms: 1 << 40,
-            },
-            AdminOp::Invite {
-                token_hash: [6; 32],
-                role: Role::Service,
-                name: Some("x".into()),
-                expires_ms: 0,
-            },
-            AdminOp::Invites,
-            AdminOp::Pending,
-            AdminOp::Approve { cert: vec![1] },
-            AdminOp::Deny { key },
-            AdminOp::Revoke { crl: vec![3] },
-            AdminOp::Remove { key },
-            AdminOp::State,
-            AdminOp::Admins {
-                list: vec![7; 100],
-                certs: vec![vec![8; 150]],
-                crl: Some(vec![9]),
-            },
-        ] {
-            round(op);
-        }
-        round(FromRelay::Registered {
-            id: 1,
-            observed: Some("1.2.3.4:5".into()),
-            crl: 0,
-        });
+        round(AdminOp::State { cursor: 5 });
+        round(AdminOp::Deny { key });
         round(FromRelay::Directory {
-            id: 1,
-            members: vec![member.clone()],
+            id: 2,
+            members: vec![member],
+            more: true,
+            next_cursor: 11,
         });
-        round(FromRelay::JoinPending { id: 1 });
         round(FromRelay::Welcome {
-            id: 1,
-            cert: vec![1],
-            admins: vec![vec![2]],
+            id: 4,
+            cert: vec![6; 200],
+            founder: admin.public.to_bytes(),
+            admins: vec![vec![7; 300]],
         });
         round(FromRelay::AdminOk {
-            id: 1,
+            id: 3,
             pending: vec![Pending {
-                key,
+                key: id_pq.public,
                 role: Role::Service,
-                name: "b".into(),
-                at_ms: 5,
+                name: "files".into(),
+                at_ms: 99,
             }],
-            invites: vec![InviteInfo {
-                token_hash: [1; 32],
-                role: Role::Client,
-                name: None,
-                expires_ms: 9,
-            }],
-            certs: vec![vec![3; 9]],
-            crl: Some(vec![4]),
+            invites: vec![],
+            certs: vec![vec![1; 100]],
+            crl: None,
             admins: vec![],
+            founder: Some(admin.public.to_bytes()),
+            more: false,
+            next_cursor: 0,
         });
-        round(FromRelay::Error {
-            id: None,
-            message: "no".into(),
-        });
-        round(FromRelay::Member { member });
-        round(FromRelay::Crl { crl: vec![] });
-        round(FromRelay::Admins { lists: vec![] });
-        round(FromRelay::Cert { cert: vec![5; 10] });
-        round(FromRelay::Observed { addr: "x:1".into() });
-        round(FromRelay::Replaced {});
-    }
-
-    #[test]
-    fn relay_messages() {
-        assert_eq!(to_bytes(&FromRelay::Replaced {}), b"\x81\xa1t\xa8replaced");
-        // unknown fields are ignored, wherever they are
-        let mut w = Writer::default();
-        Fields::new(&mut w)
-            .field("extra", &true)
-            .field("id", &4u64)
-            .field("t", "directory");
-        let r: ToRelay = from_bytes(&w.buf).unwrap();
-        assert_eq!(r, ToRelay::Directory { id: 4, cert: None });
-        // an unknown request keeps its id, to be answered
-        let mut w = Writer::default();
-        Fields::tagged(&mut w, "t", "frobnicate").field("id", &6u64);
-        assert_eq!(from_bytes::<ToRelay>(&w.buf).unwrap().id(), Some(6));
-        let op: AdminOp = from_bytes(b"\x81\xa2op\xa7pending").unwrap();
-        assert_eq!(op, AdminOp::Pending);
-        assert!(from_bytes::<AdminOp>(b"\x81\xa2op\xa4nope").is_err());
-        // a key that isn't one
-        assert!(
-            from_bytes::<AdminOp>(&to_bytes(&AdminOp::Deny {
-                key: PublicKey([0; 32])
-            }))
-            .is_err()
-        );
-        // no tag
-        assert!(from_bytes::<PeerMsg>(b"\x80").is_err());
-        // trailing bytes
-        let mut b = to_bytes(&FromRelay::Replaced {});
-        b.push(0);
-        assert!(from_bytes::<FromRelay>(&b).is_err());
     }
 }

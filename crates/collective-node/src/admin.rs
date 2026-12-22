@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use collective::admin::{self as ops, Joined};
 pub use collective::admin::{INVITE_TTL, State};
 use collective::cert::{Admins, Cert, Crl, Invite, Membership, RelayAddr, Role};
-use collective::control::{AdminOp, InviteInfo, Member, Pending};
-use collective::keys::{AdminId, AdminKey, CollectiveId, Identity, PublicKey};
+use collective::control::{AdminOp, FromRelay, InviteInfo, Member, Pending};
+use collective::keys::{AdminId, AdminKey, AdminPublicKey, CollectiveId, Identity, KeyId, PublicKey, Suite};
 use collective::{Error, Result};
 
 use crate::os::{now_ms, random};
@@ -22,6 +22,8 @@ pub struct Admin {
     pub relay: RelayAddr,
     /// the identity its calls to the relay are made with
     pub me: Identity,
+    /// the collective founder's signing public key (if known)
+    pub founder: Option<AdminPublicKey>,
 }
 
 impl Deref for Admin {
@@ -34,10 +36,27 @@ impl Deref for Admin {
 
 impl Admin {
     pub fn new(key: AdminKey, collective: CollectiveId, relay: RelayAddr, me: Identity) -> Admin {
+        let founder = (key.id == collective.founder()).then(|| key.public.clone());
         Admin {
             admin: ops::Admin::new(key, collective),
             relay,
             me,
+            founder,
+        }
+    }
+
+    pub fn with_founder(
+        key: AdminKey,
+        collective: CollectiveId,
+        founder: AdminPublicKey,
+        relay: RelayAddr,
+        me: Identity,
+    ) -> Admin {
+        Admin {
+            admin: ops::Admin::new(key, collective),
+            relay,
+            me,
+            founder: Some(founder),
         }
     }
 
@@ -45,14 +64,35 @@ impl Admin {
         RelayClient::connect(&self.me, &self.relay, &self.collective)
     }
 
-    fn op(&self, op: &AdminOp) -> Result<collective::control::FromRelay> {
-        self.client()?.admin(&self.key, op)
+    fn op(&self, op: &AdminOp) -> Result<FromRelay> {
+        self.client()?.admin(&self.key, self.founder.as_ref(), op)
+    }
+
+    fn fetch_state(&self, c: &mut RelayClient) -> Result<State> {
+        let mut pages = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let reply = c.admin(&self.key, self.founder.as_ref(), &AdminOp::State { cursor })?;
+            let (more, next) = match &reply {
+                FromRelay::AdminOk {
+                    more, next_cursor, ..
+                } => (*more, *next_cursor),
+                _ => (false, 0),
+            };
+            pages.push(reply);
+            if !more {
+                break;
+            }
+            cursor = next;
+        }
+        self.admin.state_pages(pages, now_ms())
     }
 
     /// This admin's own client, `me`, signed by itself
     pub fn own_client(&self, name: &str) -> Result<Membership> {
         let trust = self.state()?.trust;
-        self.admin.own_client(self.me.public, name, self.relay.clone(), &trust, now_ms())
+        self.admin
+            .own_client(self.me.public.clone(), name, self.relay.clone(), &trust, now_ms())
     }
 
     /// A certificate for `key`, signed now
@@ -60,8 +100,28 @@ impl Admin {
         self.admin.certify(role, key, name, expires_ms, now_ms())
     }
 
+    /// Invite for a member using this admin's transport suite (`self.me.suite()`)
     pub fn invite(&self, role: Role, name: Option<&str>, ttl: Duration) -> Result<Invite> {
-        let (op, invite) = self.admin.invite(role, name, ttl, self.relay.clone(), random(), now_ms())?;
+        self.invite_suite(self.me.suite(), role, name, ttl)
+    }
+
+    /// Invite for a member using an explicit transport `suite`
+    pub fn invite_suite(
+        &self,
+        suite: Suite,
+        role: Role,
+        name: Option<&str>,
+        ttl: Duration,
+    ) -> Result<Invite> {
+        let (op, invite) = self.admin.invite(
+            suite,
+            role,
+            name,
+            ttl,
+            self.relay.clone(),
+            random(),
+            now_ms(),
+        )?;
         self.op(&op)?;
         Ok(invite)
     }
@@ -74,63 +134,79 @@ impl Admin {
         ops::pending(self.op(&AdminOp::Pending)?)
     }
 
-    /// Approves the request of `who` (its name or key)
+    /// Approves the request of `who` (its name or key id)
     pub fn approve(&self, who: &str) -> Result<Cert> {
         let mut c = self.client()?;
-        let pending = ops::pending(c.admin(&self.key, &AdminOp::Pending)?)?;
+        let pending = ops::pending(c.admin(&self.key, self.founder.as_ref(), &AdminOp::Pending)?)?;
         let (op, cert) = self.admin.approve(&pending, who, now_ms())?;
-        c.admin(&self.key, &op)?;
+        c.admin(&self.key, self.founder.as_ref(), &op)?;
         Ok(cert)
     }
 
     pub fn deny(&self, who: &str) -> Result<()> {
         let mut c = self.client()?;
-        let pending = ops::pending(c.admin(&self.key, &AdminOp::Pending)?)?;
-        c.admin(&self.key, &ops::deny(&pending, who)?)?;
+        let pending = ops::pending(c.admin(&self.key, self.founder.as_ref(), &AdminOp::Pending)?)?;
+        c.admin(&self.key, self.founder.as_ref(), &ops::deny(&pending, who)?)?;
         Ok(())
     }
 
     pub fn state(&self) -> Result<State> {
-        self.admin.state(self.op(&AdminOp::State)?)
+        let mut c = self.client()?;
+        self.fetch_state(&mut c)
     }
 
-    /// Revokes `who` (a key, or a name only one member has); not this
+    /// Revokes `who` (a key id, or a name only one member has); not this
     /// admin's own identity
     pub fn revoke(&self, who: &str) -> Result<Crl> {
         let mut c = self.client()?;
-        let st = self.admin.state(c.admin(&self.key, &AdminOp::State)?)?;
-        if ops::resolve(&st, who)? == self.me.public {
+        let st = self.fetch_state(&mut c)?;
+        if ops::resolve(&st, who)? == self.me.id {
             return Err(Error::Config("that's this admin's own identity".into()));
         }
         let (op, crl) = self.admin.revoke(&st, who, now_ms())?;
-        c.admin(&self.key, &op)?;
+        c.admin(&self.key, self.founder.as_ref(), &op)?;
         Ok(crl)
     }
 
-    pub fn add_admin(&self, admin: AdminId) -> Result<Admins> {
+    pub fn add_admin(&self, admin: AdminPublicKey) -> Result<Admins> {
         let mut c = self.client()?;
-        let st = self.admin.state(c.admin(&self.key, &AdminOp::State)?)?;
+        let st = self.fetch_state(&mut c)?;
         let (op, list) = self.admin.add_admin(&st, admin, now_ms())?;
-        c.admin(&self.key, &op)?;
+        c.admin(&self.key, self.founder.as_ref(), &op)?;
         Ok(list)
     }
 
     /// Takes `admin` off the list, signing again what it signed
     pub fn remove_admin(&self, admin: AdminId) -> Result<Admins> {
         let mut c = self.client()?;
-        let st = self.admin.state(c.admin(&self.key, &AdminOp::State)?)?;
+        let st = self.fetch_state(&mut c)?;
         let (op, list) = self.admin.remove_admin(&st, admin, now_ms())?;
-        c.admin(&self.key, &op)?;
+        c.admin(&self.key, self.founder.as_ref(), &op)?;
         Ok(list)
     }
 }
 
-/// The services, as the relay's directory has them
+/// The services, as the relay's directory has them (paginated and verified)
 pub fn services(me: &Identity, membership: &Membership) -> Result<Vec<(Cert, Member)>> {
     let mut c = RelayClient::connect(me, &membership.relay, &membership.collective)?;
     let cert = membership.cert()?;
-    let reply = c.request(|id| ops::directory(id, &cert))?;
-    ops::services(membership, reply)
+    let mut pages = Vec::new();
+    let mut cursor = 0;
+    loop {
+        let reply = c.request(|id| ops::directory(id, &cert, Some(&membership.founder), cursor))?;
+        let (more, next) = match &reply {
+            FromRelay::Directory {
+                more, next_cursor, ..
+            } => (*more, *next_cursor),
+            _ => (false, 0),
+        };
+        pages.push(reply);
+        if !more {
+            break;
+        }
+        cursor = next;
+    }
+    ops::services_pages(membership, pages, now_ms())
 }
 
 /// `me` asks to join with `invite`, as `name`; `waiting` is called once
@@ -140,9 +216,16 @@ pub fn join(
     me: &Identity,
     invite: &Invite,
     name: &str,
-    waiting: &dyn Fn(&PublicKey),
+    waiting: &dyn Fn(&KeyId),
     timeout: Duration,
 ) -> Result<Membership> {
+    if me.suite() != invite.suite {
+        return Err(Error::Config(format!(
+            "invite is for suite {}, this identity is {}",
+            invite.suite,
+            me.suite()
+        )));
+    }
     let deadline = Instant::now() + timeout;
     let mut told = false;
     loop {
@@ -157,13 +240,12 @@ pub fn join(
                 Ok(reply) => match ops::joined(me, invite, reply, now_ms())? {
                     Joined::Pending => {
                         if !told {
-                            waiting(&me.public);
+                            waiting(&me.id);
                             told = true;
                         }
                     }
                     Joined::Member(m) => return Ok(m),
                 },
-                // waited long: ask again (a new call)
                 Err(Error::Unreachable(_)) => break,
                 Err(e) => return Err(e),
             }

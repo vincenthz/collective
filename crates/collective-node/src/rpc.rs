@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use collective::call::{CallEvent, RelayCall};
 use collective::cert::RelayAddr;
 use collective::control::{AdminOp, FromRelay, ToRelay};
-use collective::keys::{AdminKey, CollectiveId, Identity};
+use collective::keys::{AdminKey, AdminPublicKey, CollectiveId, Identity};
 use collective::wire::PathAddr;
 use collective::{Error, Result};
 
@@ -114,8 +114,13 @@ impl RelayClient {
         self.wait(id, TIMEOUT)
     }
 
-    pub fn admin(&mut self, admin: &AdminKey, op: &AdminOp) -> Result<FromRelay> {
-        let id = self.call.admin(Instant::now(), admin, op)?;
+    pub fn admin(
+        &mut self,
+        admin: &AdminKey,
+        founder: Option<&AdminPublicKey>,
+        op: &AdminOp,
+    ) -> Result<FromRelay> {
+        let id = self.call.admin(Instant::now(), admin, founder, op)?;
         self.wait(id, TIMEOUT)
     }
 }
@@ -132,6 +137,7 @@ impl Drop for RelayClient {
 }
 
 fn write_frame(w: &mut TcpStream, p: &[u8]) -> Result<()> {
+    let _ = w.set_write_timeout(Some(TIMEOUT));
     let mut f = (p.len() as u16).to_be_bytes().to_vec();
     f.extend_from_slice(p);
     w.write_all(&f)

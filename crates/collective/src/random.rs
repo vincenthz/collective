@@ -3,21 +3,28 @@
 //! What is made once takes its random bytes as an array (a key, an invite's
 //! token, a handshake's ephemeral key). What keeps running (a [`Core`],
 //! a call to the relay, the relay) takes a 32-byte seed when it is made and
-//! draws from a [`Random`] on it: BLAKE2s, keyed, in counter mode, its key
-//! replaced at every draw (fast key erasure), so what was drawn can't be
-//! found again from its state.
+//! draws from a [`Random`] on it: BLAKE2b (512-bit), keyed, in counter mode,
+//! its key replaced at every draw (fast key erasure), so what was drawn can't
+//! be found again from its state.
 //!
 //! [`Core`]: crate::core::Core
 
-use cryptoxide::hashing::blake2s::ContextDyn;
+use cryptoxide::hashing::blake2b::ContextDyn;
 use hiss::rand_core::{Infallible, TryCryptoRng, TryRng};
+use hiss::zeroize::zeroize_array;
 
 /// The size of a seed
 pub const SEED: usize = 32;
 
 /// A generator on a seed (which must be random: from the OS, say)
 pub struct Random {
-    key: [u8; 32],
+    key: [u8; 64],
+}
+
+impl Drop for Random {
+    fn drop(&mut self) {
+        zeroize_array(&mut self.key);
+    }
 }
 
 impl std::fmt::Debug for Random {
@@ -28,12 +35,16 @@ impl std::fmt::Debug for Random {
 
 impl Random {
     pub fn new(seed: [u8; SEED]) -> Random {
-        Random { key: seed }
+        let mut key = [0u8; 64];
+        ContextDyn::new_keyed(64, &seed)
+            .update(b"collective rng init 1")
+            .finalize_at(&mut key);
+        Random { key }
     }
 
-    fn block(&self, tag: u8, counter: u64) -> [u8; 32] {
-        let mut out = [0; 32];
-        ContextDyn::new_keyed(32, &self.key)
+    fn block(&self, tag: u8, counter: u64) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        ContextDyn::new_keyed(64, &self.key)
             .update(&[tag])
             .update(&counter.to_le_bytes())
             .finalize_at(&mut out);
@@ -42,15 +53,22 @@ impl Random {
 
     pub fn fill(&mut self, dest: &mut [u8]) {
         let next = self.block(0, 0);
-        for (i, chunk) in dest.chunks_mut(32).enumerate() {
-            let b = self.block(1, i as u64);
+        for (i, chunk) in dest.chunks_mut(64).enumerate() {
+            let mut b = self.block(1, i as u64);
             chunk.copy_from_slice(&b[..chunk.len()]);
+            zeroize_array(&mut b);
         }
         self.key = next;
     }
 
     pub fn bytes<const N: usize>(&mut self) -> [u8; N] {
         let mut b = [0; N];
+        self.fill(&mut b);
+        b
+    }
+
+    pub fn vec(&mut self, len: usize) -> Vec<u8> {
+        let mut b = vec![0; len];
         self.fill(&mut b);
         b
     }
@@ -64,6 +82,29 @@ impl Random {
         Random::new(self.bytes())
     }
 }
+
+/// A `CryptoRng` adapter over `&mut Random` (or owned `Random`) for hiss
+/// handshakes and ML-DSA signing.
+pub(crate) struct RandomRng(pub(crate) Random);
+
+impl TryRng for RandomRng {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        Ok(self.0.u32())
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        Ok(u64::from_le_bytes(self.0.bytes()))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
+        self.0.fill(dst);
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for RandomRng {}
 
 /// The given bytes, once: for hiss, which draws a handshake's ephemeral
 /// key from a `CryptoRng`. Drawing more than they are is a bug.
@@ -106,7 +147,7 @@ impl<const N: usize> TryCryptoRng for Given<N> {}
 
 impl<const N: usize> Drop for Given<N> {
     fn drop(&mut self) {
-        self.bytes = [0; N];
+        zeroize_array(&mut self.bytes);
     }
 }
 
@@ -126,8 +167,8 @@ mod tests {
     fn draws() {
         let mut a = Random::new([7; 32]);
         let mut b = Random::new([7; 32]);
-        let x: [u8; 40] = a.bytes();
-        assert_eq!(x, b.bytes::<40>());
+        let x: [u8; 80] = a.bytes();
+        assert_eq!(x, b.bytes::<80>());
         // never the same twice
         assert_ne!(a.bytes::<32>(), Random::new([7; 32]).bytes::<32>());
         assert_ne!(&x[..32], &x[8..40]);

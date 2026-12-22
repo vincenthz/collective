@@ -3,22 +3,15 @@
 //! (`RelayCall::admin`), and the reply is read back here; one that depends
 //! on what the relay holds takes the [`State`] (the reply to
 //! `AdminOp::State`) or the pending requests (to `AdminOp::Pending`).
-//!
-//! Time is the caller's: `now_ms` is unix time in milliseconds, for what
-//! is signed and for checking certificates' expiry. So are random bytes.
-//!
-//! A collective's id is its founder's admin key. Any admin may let in
-//! clients and services (an invite, or a certificate for a key it was
-//! given), revoke them, and change the admin list; removing an admin signs
-//! again, with this admin's key, what the removed one signed, so it stays
-//! good and the removed key can't make more.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use crate::cert::{Admins, Cert, Crl, Invite, Membership, RelayAddr, Role, Trust};
 use crate::control::{AdminOp, FromRelay, InviteInfo, Member, Pending, ToRelay};
-use crate::keys::{AdminId, AdminKey, CollectiveId, Identity, PublicKey};
+use crate::keys::{
+    AdminId, AdminKey, AdminPublicKey, CollectiveId, Identity, KeyId, PublicKey, Suite,
+};
 use crate::{Error, Result};
 
 /// How long an invite is good for, unless told
@@ -30,7 +23,7 @@ fn unexpected() -> Error {
 
 /// What the relay holds of a collective, as an admin sees it
 pub struct State {
-    /// the certificates of every client and service it knows
+    /// the verified certificates of every client and service it knows
     pub certs: Vec<Cert>,
     /// the admin chain and the revocation list
     pub trust: Trust,
@@ -53,6 +46,11 @@ impl Admin {
         Admin { key, collective }
     }
 
+    /// The founder's public key if this admin IS the founder
+    pub fn founder_key(&self) -> Option<&AdminPublicKey> {
+        (self.key.id == self.collective.founder()).then_some(&self.key.public)
+    }
+
     /// A client certificate for the admin's own identity `me` (an admin
     /// needs no one to let it in): its membership, with the chain of
     /// `trust` (the founder alone, for a new collective)
@@ -71,15 +69,32 @@ impl Admin {
 
     /// A certificate for `key`, given by its application: it is a member
     /// once it has it (nothing goes to the relay)
-    pub fn certify(&self, role: Role, key: PublicKey, name: &str, expires_ms: u64, now_ms: u64) -> Result<Cert> {
-        Cert::sign(&self.key, self.collective, role, key, name, expires_ms, now_ms)
+    pub fn certify(
+        &self,
+        role: Role,
+        key: PublicKey,
+        name: &str,
+        expires_ms: u64,
+        now_ms: u64,
+    ) -> Result<Cert> {
+        Cert::sign(
+            &self.key,
+            self.collective,
+            role,
+            key,
+            name,
+            expires_ms,
+            now_ms,
+        )
     }
 
-    /// An invite for a new client or service (named `name`, or as it
+    /// An invite for a new client or service of `suite` (named `name`, or as it
     /// asks), good for `ttl` from `now_ms`, and the operation that tells
     /// the relay; `token`: random bytes
+    #[allow(clippy::too_many_arguments)]
     pub fn invite(
         &self,
+        suite: Suite,
         role: Role,
         name: Option<&str>,
         ttl: Duration,
@@ -99,6 +114,7 @@ impl Admin {
             expires_ms: now_ms + ttl.as_millis() as u64,
         };
         let invite = Invite {
+            suite,
             token,
             collective: self.collective,
             relay,
@@ -106,48 +122,80 @@ impl Admin {
         Ok((op, invite))
     }
 
-    /// Approves the request of `who` (its name or key), among `pending`: it
+    /// Approves the request of `who` (its name or key id), among `pending`: it
     /// becomes a member, in the role of its invite
     pub fn approve(&self, pending: &[Pending], who: &str, now_ms: u64) -> Result<(AdminOp, Cert)> {
         let p = find(pending, who)?;
-        let cert = self.certify(p.role, p.key, &p.name, 0, now_ms)?;
+        let cert = self.certify(p.role, p.key.clone(), &p.name, 0, now_ms)?;
         let op = AdminOp::Approve {
             cert: cert.to_bytes(),
         };
         Ok((op, cert))
     }
 
-    /// The certificates, the admin chain and the revocation list the
-    /// relay holds, from its reply to `AdminOp::State`; an error if this
-    /// key is not an admin
-    pub fn state(&self, reply: FromRelay) -> Result<State> {
-        let FromRelay::AdminOk {
-            certs, crl, admins, ..
-        } = reply
-        else {
-            return Err(unexpected());
-        };
-        let mut trust = Trust::new(self.collective);
-        trust.extend_all(&admins)?;
-        if let Some(crl) = crl {
+    /// Parses one or more paginated replies to `AdminOp::State` into a verified
+    /// [`State`]; verifies every certificate against `trust`.
+    pub fn state_pages(&self, replies: Vec<FromRelay>, now_ms: u64) -> Result<State> {
+        let mut trust = Trust::empty(self.collective);
+        if let Some(f) = self.founder_key() {
+            trust.set_founder(f.clone())?;
+        }
+        let mut raw_certs: Vec<Vec<u8>> = Vec::new();
+        let mut raw_crl: Option<Vec<u8>> = None;
+        let mut raw_admins: Vec<Vec<u8>> = Vec::new();
+        for reply in replies {
+            let FromRelay::AdminOk {
+                certs,
+                crl,
+                admins,
+                founder,
+                ..
+            } = reply
+            else {
+                return Err(unexpected());
+            };
+            if let Some(fb) = founder {
+                let fpk = AdminPublicKey::from_bytes(&fb).map_err(Error::Config)?;
+                trust.set_founder(fpk)?;
+            }
+            if !admins.is_empty() {
+                raw_admins = admins;
+            }
+            if crl.is_some() {
+                raw_crl = crl;
+            }
+            raw_certs.extend(certs);
+        }
+        trust.extend_all(&raw_admins)?;
+        if let Some(crl) = raw_crl {
             trust.set_crl(Crl::from_bytes(&crl, &self.collective)?)?;
         }
-        if !trust.is_admin(&self.key.public) {
+        if !trust.is_admin(&self.key.id) {
             return Err(Error::Refused("this key is not an admin".into()));
         }
-        let certs = certs
+        // Only retain certificates belonging to this collective that verify under trust
+        let certs = raw_certs
             .iter()
-            .filter_map(|c| Cert::from_bytes(c).ok())
+            .filter_map(|c| {
+                let cert = Cert::from_bytes(c).ok()?;
+                trust.check(&cert, now_ms).ok()?;
+                Some(cert)
+            })
             .collect();
         Ok(State { certs, trust })
     }
 
-    /// Revokes `who` (a client's or service's key, or a name only one of
+    /// Single-page convenience wrapper around [`Admin::state_pages`]
+    pub fn state(&self, reply: FromRelay, now_ms: u64) -> Result<State> {
+        self.state_pages(vec![reply], now_ms)
+    }
+
+    /// Revokes `who` (a client's or service's key id, or a name only one of
     /// them has): a new revocation list
     pub fn revoke(&self, st: &State, who: &str, now_ms: u64) -> Result<(AdminOp, Crl)> {
         let key = resolve(st, who)?;
         let previous = st.trust.crl();
-        let mut revoked: BTreeSet<PublicKey> =
+        let mut revoked: BTreeSet<KeyId> =
             previous.map(|c| c.revoked.clone()).unwrap_or_default();
         revoked.insert(key);
         let crl = Crl::sign(
@@ -163,11 +211,17 @@ impl Admin {
         Ok((op, crl))
     }
 
-    /// Makes `admin` an admin too
-    pub fn add_admin(&self, st: &State, admin: AdminId, now_ms: u64) -> Result<(AdminOp, Admins)> {
+    /// Makes `admin` (of any suite!) an admin too
+    pub fn add_admin(
+        &self,
+        st: &State,
+        admin: AdminPublicKey,
+        now_ms: u64,
+    ) -> Result<(AdminOp, Admins)> {
         let mut set = st.trust.admins().clone();
-        if !set.insert(admin) {
-            return Err(Error::Config(format!("{admin} is an admin already")));
+        let id = admin.id();
+        if set.insert(id, admin).is_some() {
+            return Err(Error::Config(format!("{id} is an admin already")));
         }
         let list = st.trust.next(&self.key, set, now_ms)?;
         let op = AdminOp::Admins {
@@ -182,14 +236,19 @@ impl Admin {
     /// signed are signed again by this admin, so their holders stay
     /// members, and so is the revocation list if it signed the current
     /// one.
-    pub fn remove_admin(&self, st: &State, admin: AdminId, now_ms: u64) -> Result<(AdminOp, Admins)> {
-        if admin == self.key.public {
+    pub fn remove_admin(
+        &self,
+        st: &State,
+        admin: AdminId,
+        now_ms: u64,
+    ) -> Result<(AdminOp, Admins)> {
+        if admin == self.key.id {
             return Err(Error::Config(
                 "another admin removes this one (it signs again what this one signed)".into(),
             ));
         }
         let mut set = st.trust.admins().clone();
-        if !set.remove(&admin) {
+        if set.remove(&admin).is_none() {
             return Err(Error::Unknown(format!("{admin} is not an admin")));
         }
         let certs = st
@@ -202,7 +261,16 @@ impl Admin {
             .trust
             .crl()
             .filter(|c| c.signer == admin)
-            .map(|c| Crl::sign(&self.key, self.collective, c.seq + 1, c.revoked.clone(), now_ms).to_bytes());
+            .map(|c| {
+                Crl::sign(
+                    &self.key,
+                    self.collective,
+                    c.seq + 1,
+                    c.revoked.clone(),
+                    now_ms,
+                )
+                .to_bytes()
+            });
         let list = st.trust.next(&self.key, set, now_ms)?;
         let op = AdminOp::Admins {
             list: list.to_bytes(),
@@ -213,14 +281,14 @@ impl Admin {
     }
 }
 
-/// The key of `who`: a key, or a name only one member has
-pub fn resolve(st: &State, who: &str) -> Result<PublicKey> {
-    if let Ok(k) = who.parse::<PublicKey>() {
+/// The key id of `who`: a key id, or a name only one member has
+pub fn resolve(st: &State, who: &str) -> Result<KeyId> {
+    if let Ok(k) = who.parse::<KeyId>() {
         return Ok(k);
     }
     let named: Vec<&Cert> = st.certs.iter().filter(|c| c.name == who).collect();
     match named[..] {
-        [c] => Ok(c.key),
+        [c] => Ok(c.key_id()),
         [] => Err(Error::Unknown(who.to_string())),
         _ => Err(Error::Config(format!(
             "{who} is a client's and a service's name: give the key"
@@ -228,18 +296,18 @@ pub fn resolve(st: &State, who: &str) -> Result<PublicKey> {
     }
 }
 
-/// The request of `who` (a name or a key) among `pending`
+/// The request of `who` (a name or a key id) among `pending`
 pub fn find<'a>(pending: &'a [Pending], who: &str) -> Result<&'a Pending> {
     pending
         .iter()
-        .find(|p| p.name == who || who.parse::<PublicKey>().is_ok_and(|k| k == p.key))
+        .find(|p| p.name == who || who.parse::<KeyId>().is_ok_and(|k| k == p.key.id()))
         .ok_or_else(|| Error::Unknown(format!("no join request from {who}")))
 }
 
-/// Drops the request of `who` (a name or a key) among `pending`
+/// Drops the request of `who` (a name or a key id) among `pending`
 pub fn deny(pending: &[Pending], who: &str) -> Result<AdminOp> {
     Ok(AdminOp::Deny {
-        key: find(pending, who)?.key,
+        key: find(pending, who)?.key.id(),
     })
 }
 
@@ -259,32 +327,52 @@ pub fn invites(reply: FromRelay) -> Result<Vec<InviteInfo>> {
     }
 }
 
-/// The request for the relay's directory, from a member that doesn't
-/// register (its certificate shown)
-pub fn directory(id: u64, cert: &Cert) -> ToRelay {
+/// The request for one page of the relay's directory, from a member that
+/// doesn't register (its certificate and founder key shown on page 0)
+pub fn directory(id: u64, cert: &Cert, founder: Option<&AdminPublicKey>, cursor: u64) -> ToRelay {
     ToRelay::Directory {
         id,
-        cert: Some(cert.to_bytes()),
+        cert: (cursor == 0).then(|| cert.to_bytes()),
+        founder: (cursor == 0).then(|| founder.map(AdminPublicKey::to_bytes)).flatten(),
+        cursor,
     }
 }
 
-/// The services, from the reply to [`directory`]
-pub fn services(membership: &Membership, reply: FromRelay) -> Result<Vec<(Cert, Member)>> {
-    match reply {
-        FromRelay::Directory { members, .. } => Ok(members
-            .into_iter()
-            .filter_map(|m| {
-                let cert = Cert::from_bytes(&m.cert).ok()?;
-                (cert.collective == membership.collective).then_some((cert, m))
-            })
-            .collect()),
-        _ => Err(unexpected()),
+/// Verified services from one or more paginated replies to [`directory`].
+/// Every certificate is checked against `membership.trust()` and `Role::Service`.
+pub fn services_pages(
+    membership: &Membership,
+    replies: Vec<FromRelay>,
+    now_ms: u64,
+) -> Result<Vec<(Cert, Member)>> {
+    let trust = membership.trust();
+    let mut out = Vec::new();
+    for reply in replies {
+        let FromRelay::Directory { members, .. } = reply else {
+            return Err(unexpected());
+        };
+        for m in members {
+            let Ok(cert) = Cert::from_bytes(&m.cert) else {
+                continue;
+            };
+            if cert.role == Role::Service && trust.check(&cert, now_ms).is_ok() {
+                out.push((cert, m));
+            }
+        }
     }
+    Ok(out)
 }
 
-/// Asking to join with `invite`, as `name`: sent over a call to the
-/// invite's relay, for the invite's collective, and again (on a new call)
-/// as long as the answer is [`Joined::Pending`]
+/// Single-page convenience wrapper around [`services_pages`]
+pub fn services(
+    membership: &Membership,
+    reply: FromRelay,
+    now_ms: u64,
+) -> Result<Vec<(Cert, Member)>> {
+    services_pages(membership, vec![reply], now_ms)
+}
+
+/// Asking to join with `invite`, as `name`
 pub fn join(id: u64, invite: &Invite, name: &str) -> ToRelay {
     ToRelay::Join {
         id,
@@ -304,15 +392,26 @@ pub enum Joined {
 pub fn joined(me: &Identity, invite: &Invite, reply: FromRelay, now_ms: u64) -> Result<Joined> {
     match reply {
         FromRelay::JoinPending { .. } => Ok(Joined::Pending),
-        FromRelay::Welcome { cert, admins, .. } => {
+        FromRelay::Welcome {
+            cert,
+            founder,
+            admins,
+            ..
+        } => {
             let cert = Cert::from_bytes(&cert)?;
             if cert.key != me.public {
                 return Err(Error::Protocol("a certificate for another key".into()));
             }
-            let mut trust = Trust::new(invite.collective);
+            let founder_pk = AdminPublicKey::from_bytes(&founder).map_err(Error::Config)?;
+            let mut trust = Trust::empty(invite.collective);
+            trust.set_founder(founder_pk)?;
             trust.extend_all(&admins)?;
             trust.check(&cert, now_ms)?;
-            Ok(Joined::Member(Membership::new(&cert, invite.relay.clone(), &trust)))
+            Ok(Joined::Member(Membership::new(
+                &cert,
+                invite.relay.clone(),
+                &trust,
+            )))
         }
         _ => Err(unexpected()),
     }

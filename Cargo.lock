@@ -19,6 +19,7 @@ name = "collective"
 version = "0.1.0"
 dependencies = [
  "cryptoxide",
+ "eccoxide",
  "getrandom",
  "hiss",
  "serde",
@@ -31,6 +32,7 @@ dependencies = [
  "collective",
  "collective-relay",
  "getrandom",
+ "hiss",
  "libc",
  "mio",
  "serde",
@@ -76,9 +78,12 @@ checksum = "b99e9b73249bffabb8d0bcec605d95beac862ef89dbe939402dd3bb112e87416"
 
 [[package]]
 name = "eccoxide"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c65b5991bc60ba7af012ba59561243fa0e6ef80f50c162909cd53354d3b0438b"
+checksum = "5dff3772d338c739299c28d925adf2c2456f7f20a57644a5e09040e72f6ffb89"
+dependencies = [
+ "cryptoxide",
+]
 
 [[package]]
 name = "getrandom"
@@ -135,9 +140,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "log"
@@ -153,9 +158,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "mio"
-version = "1.2.5"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "log",
@@ -283,9 +288,9 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",

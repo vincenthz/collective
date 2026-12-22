@@ -1,22 +1,37 @@
-//! Packets and frames, as PROTOCOL.md lays them out.
+//! Packets, handshake fragmentation, stateless cookies, and frames, as
+//! PROTOCOL.md lays them out.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use hiss::zeroize::zeroize_array;
 
 use crate::codec::{R, Reader, Short, put_addr, put_varint, varint_len};
-use crate::noise::{MSG1, MSG2};
+use crate::keys::Suite;
+use crate::noise;
+use crate::random::Random;
 
 pub const INIT: u8 = 1;
 pub const RESP: u8 = 2;
 pub const DATA: u8 = 3;
 pub const PROBE: u8 = 4;
 pub const PROBE_REPLY: u8 = 5;
-/// An init to the relay: the collective's hint, then an init
+/// An init to the relay: suite, sender, collective hint, cookie, fragment, payload
 pub const RELAY_INIT: u8 = 6;
+/// Stateless anti-amplification cookie from responder to initiator
+pub const COOKIE: u8 = 7;
 
 /// A packet between members, on any path
 pub const MAX_PACKET: usize = 1200;
 /// A packet between a member and the relay (it wraps forwarded ones)
 pub const MAX_RELAY_PACKET: usize = 1400;
+/// Max handshake payload per fragment (keeps every fragment <= MAX_PACKET)
+pub const MAX_FRAG_PAYLOAD: usize = 1120;
+/// Max fragments in one handshake message
+pub const MAX_FRAGS: usize = 8;
+/// Max reassembled handshake message size
+pub const MAX_HANDSHAKE_MSG: usize = MAX_FRAG_PAYLOAD * MAX_FRAGS;
 /// type, receiver, counter
 pub const DATA_HEADER: usize = 13;
 pub const PROBE_LEN: usize = 32;
@@ -42,6 +57,17 @@ impl PathAddr {
             _ => None,
         }
     }
+
+    /// Bytes of the remote IP address (for stateless cookie binding over UDP)
+    pub fn udp_ip_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            PathAddr::Udp(a) => Some(match a.ip() {
+                IpAddr::V4(v4) => v4.octets().to_vec(),
+                IpAddr::V6(v6) => v6.octets().to_vec(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for PathAddr {
@@ -57,13 +83,22 @@ impl std::fmt::Display for PathAddr {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Packet<'a> {
     Init {
+        suite: Suite,
         sender: u32,
-        msg1: &'a [u8; MSG1],
+        cookie: [u8; 16],
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &'a [u8],
     },
     Resp {
+        suite: Suite,
         sender: u32,
         receiver: u32,
-        msg2: &'a [u8; MSG2],
+        /// 2, 3, or 4 (step 2 for IK/pqIK & XX/pqXX; step 3 for XX/pqXX; step 4 for pqXX)
+        step: u8,
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &'a [u8],
     },
     Data {
         receiver: u32,
@@ -73,9 +108,17 @@ pub enum Packet<'a> {
         ciphertext: &'a [u8],
     },
     RelayInit {
+        suite: Suite,
         sender: u32,
         hint: [u8; 8],
-        msg1: &'a [u8; MSG1],
+        cookie: [u8; 16],
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &'a [u8],
+    },
+    Cookie {
+        receiver: u32,
+        cookie: [u8; 16],
     },
     Probe {
         nonce: [u8; 8],
@@ -86,23 +129,84 @@ pub enum Packet<'a> {
     },
 }
 
+fn valid_frag(idx: u8, cnt: u8, payload: &[u8]) -> bool {
+    cnt >= 1
+        && (cnt as usize) <= MAX_FRAGS
+        && idx < cnt
+        && !payload.is_empty()
+        && payload.len() <= MAX_FRAG_PAYLOAD
+}
+
 pub fn parse_packet(b: &[u8]) -> Option<Packet<'_>> {
+    if b.len() > MAX_RELAY_PACKET {
+        return None;
+    }
     let mut r = Reader::new(b);
     let p = match r.u8().ok()? {
-        INIT => Packet::Init {
-            sender: r.u32().ok()?,
-            msg1: r.bytes(MSG1).ok()?.try_into().ok()?,
-        },
-        RELAY_INIT => Packet::RelayInit {
-            sender: r.u32().ok()?,
-            hint: r.array().ok()?,
-            msg1: r.bytes(MSG1).ok()?.try_into().ok()?,
-        },
-        RESP => Packet::Resp {
-            sender: r.u32().ok()?,
-            receiver: r.u32().ok()?,
-            msg2: r.bytes(MSG2).ok()?.try_into().ok()?,
-        },
+        INIT => {
+            let suite = Suite::from_code(r.u8().ok()?)?;
+            let sender = r.u32().ok()?;
+            let cookie = r.array().ok()?;
+            let frag_idx = r.u8().ok()?;
+            let frag_cnt = r.u8().ok()?;
+            let payload = r.rest();
+            if !valid_frag(frag_idx, frag_cnt, payload) {
+                return None;
+            }
+            return Some(Packet::Init {
+                suite,
+                sender,
+                cookie,
+                frag_idx,
+                frag_cnt,
+                payload,
+            });
+        }
+        RELAY_INIT => {
+            let suite = Suite::from_code(r.u8().ok()?)?;
+            let sender = r.u32().ok()?;
+            let hint = r.array().ok()?;
+            let cookie = r.array().ok()?;
+            let frag_idx = r.u8().ok()?;
+            let frag_cnt = r.u8().ok()?;
+            let payload = r.rest();
+            if !valid_frag(frag_idx, frag_cnt, payload) {
+                return None;
+            }
+            return Some(Packet::RelayInit {
+                suite,
+                sender,
+                hint,
+                cookie,
+                frag_idx,
+                frag_cnt,
+                payload,
+            });
+        }
+        RESP => {
+            let suite = Suite::from_code(r.u8().ok()?)?;
+            let sender = r.u32().ok()?;
+            let receiver = r.u32().ok()?;
+            let step = r.u8().ok()?;
+            if !(2..=4).contains(&step) {
+                return None;
+            }
+            let frag_idx = r.u8().ok()?;
+            let frag_cnt = r.u8().ok()?;
+            let payload = r.rest();
+            if !valid_frag(frag_idx, frag_cnt, payload) {
+                return None;
+            }
+            return Some(Packet::Resp {
+                suite,
+                sender,
+                receiver,
+                step,
+                frag_idx,
+                frag_cnt,
+                payload,
+            });
+        }
         DATA => {
             let receiver = r.u32().ok()?;
             let counter = r.u64().ok()?;
@@ -117,6 +221,10 @@ pub fn parse_packet(b: &[u8]) -> Option<Packet<'_>> {
                 ciphertext,
             });
         }
+        COOKIE => Packet::Cookie {
+            receiver: r.u32().ok()?,
+            cookie: r.array().ok()?,
+        },
         PROBE => {
             if b.len() < PROBE_LEN {
                 return None;
@@ -134,26 +242,90 @@ pub fn parse_packet(b: &[u8]) -> Option<Packet<'_>> {
     (r.left() == 0).then_some(p)
 }
 
-pub fn init(sender: u32, msg1: &[u8; MSG1]) -> Vec<u8> {
-    let mut b = vec![INIT];
-    b.extend_from_slice(&sender.to_be_bytes());
-    b.extend_from_slice(msg1);
-    b
+fn split_chunks(msg: &[u8]) -> (u8, impl Iterator<Item = (u8, &[u8])>) {
+    let cnt = msg.len().div_ceil(MAX_FRAG_PAYLOAD).max(1);
+    assert!(cnt <= MAX_FRAGS, "handshake message too large to fragment");
+    (
+        cnt as u8,
+        msg.chunks(MAX_FRAG_PAYLOAD)
+            .enumerate()
+            .map(|(i, c)| (i as u8, c)),
+    )
 }
 
-pub fn relay_init(sender: u32, hint: &[u8; 8], msg1: &[u8; MSG1]) -> Vec<u8> {
-    let mut b = vec![RELAY_INIT];
-    b.extend_from_slice(&sender.to_be_bytes());
-    b.extend_from_slice(hint);
-    b.extend_from_slice(msg1);
-    b
+/// Encodes a peer `Init` message into one or more UDP-sized packets
+pub fn init_packets(suite: Suite, sender: u32, cookie: [u8; 16], msg1: &[u8]) -> Vec<Vec<u8>> {
+    let (cnt, chunks) = split_chunks(msg1);
+    chunks
+        .map(|(idx, chunk)| {
+            let mut b = Vec::with_capacity(24 + chunk.len());
+            b.push(INIT);
+            b.push(suite.code());
+            b.extend_from_slice(&sender.to_be_bytes());
+            b.extend_from_slice(&cookie);
+            b.push(idx);
+            b.push(cnt);
+            b.extend_from_slice(chunk);
+            b
+        })
+        .collect()
 }
 
-pub fn resp(sender: u32, receiver: u32, msg2: &[u8; MSG2]) -> Vec<u8> {
-    let mut b = vec![RESP];
-    b.extend_from_slice(&sender.to_be_bytes());
+/// Encodes a `RelayInit` message into one or more UDP-sized packets
+pub fn relay_init_packets(
+    suite: Suite,
+    sender: u32,
+    hint: &[u8; 8],
+    cookie: [u8; 16],
+    msg1: &[u8],
+) -> Vec<Vec<u8>> {
+    let (cnt, chunks) = split_chunks(msg1);
+    chunks
+        .map(|(idx, chunk)| {
+            let mut b = Vec::with_capacity(32 + chunk.len());
+            b.push(RELAY_INIT);
+            b.push(suite.code());
+            b.extend_from_slice(&sender.to_be_bytes());
+            b.extend_from_slice(hint);
+            b.extend_from_slice(&cookie);
+            b.push(idx);
+            b.push(cnt);
+            b.extend_from_slice(chunk);
+            b
+        })
+        .collect()
+}
+
+/// Encodes a handshake response (`step` = 2, 3, or 4) into one or more packets
+pub fn resp_packets(
+    suite: Suite,
+    sender: u32,
+    receiver: u32,
+    step: u8,
+    payload: &[u8],
+) -> Vec<Vec<u8>> {
+    let (cnt, chunks) = split_chunks(payload);
+    chunks
+        .map(|(idx, chunk)| {
+            let mut b = Vec::with_capacity(13 + chunk.len());
+            b.push(RESP);
+            b.push(suite.code());
+            b.extend_from_slice(&sender.to_be_bytes());
+            b.extend_from_slice(&receiver.to_be_bytes());
+            b.push(step);
+            b.push(idx);
+            b.push(cnt);
+            b.extend_from_slice(chunk);
+            b
+        })
+        .collect()
+}
+
+pub fn cookie_packet(receiver: u32, cookie: [u8; 16]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(21);
+    b.push(COOKIE);
     b.extend_from_slice(&receiver.to_be_bytes());
-    b.extend_from_slice(msg2);
+    b.extend_from_slice(&cookie);
     b
 }
 
@@ -178,6 +350,170 @@ pub fn probe_reply(nonce: [u8; 8], addr: SocketAddr) -> Vec<u8> {
     put_addr(&mut b, Some(addr));
     b
 }
+
+// ---- Handshake fragment reassembly
+
+const REASSEMBLY_TTL: Duration = Duration::from_secs(5);
+const MAX_REASSEMBLY_ENTRIES: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FragKey {
+    pub from: PathAddr,
+    pub kind: u8,
+    pub suite: Suite,
+    pub sender: u32,
+    pub receiver: u32,
+    pub step: u8,
+}
+
+struct FragEntry {
+    started: Instant,
+    cnt: u8,
+    parts: Vec<Option<Vec<u8>>>,
+    received: u8,
+    bytes: usize,
+}
+
+/// Bounded reassembly buffer for multi-fragment PQ handshake messages
+#[derive(Default)]
+pub struct Reassembler {
+    entries: HashMap<FragKey, FragEntry>,
+}
+
+impl Reassembler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn prune(&mut self, now: Instant) {
+        self.entries
+            .retain(|_, e| now.saturating_duration_since(e.started) < REASSEMBLY_TTL);
+    }
+
+    /// Feeds one fragment; returns `Some(complete_payload)` once all fragments arrive.
+    /// Single-fragment packets return immediately without allocating an entry.
+    pub fn push(
+        &mut self,
+        now: Instant,
+        key: FragKey,
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        if frag_cnt == 1 && frag_idx == 0 {
+            return Some(payload.to_vec());
+        }
+        if !valid_frag(frag_idx, frag_cnt, payload) {
+            return None;
+        }
+        if !self.entries.contains_key(&key) {
+            if self.entries.len() >= MAX_REASSEMBLY_ENTRIES {
+                self.prune(now);
+                if self.entries.len() >= MAX_REASSEMBLY_ENTRIES {
+                    return None;
+                }
+            }
+            self.entries.insert(
+                key,
+                FragEntry {
+                    started: now,
+                    cnt: frag_cnt,
+                    parts: vec![None; frag_cnt as usize],
+                    received: 0,
+                    bytes: 0,
+                },
+            );
+        }
+        let e = self.entries.get_mut(&key)?;
+        if e.cnt != frag_cnt {
+            self.entries.remove(&key);
+            return None;
+        }
+        let slot = &mut e.parts[frag_idx as usize];
+        if slot.is_none() {
+            if e.bytes + payload.len() > MAX_HANDSHAKE_MSG {
+                self.entries.remove(&key);
+                return None;
+            }
+            e.bytes += payload.len();
+            *slot = Some(payload.to_vec());
+            e.received += 1;
+        }
+        if e.received == e.cnt {
+            let e = self.entries.remove(&key)?;
+            let mut full = Vec::with_capacity(e.bytes);
+            for p in e.parts {
+                full.extend_from_slice(&p?);
+            }
+            return Some(full);
+        }
+        None
+    }
+}
+
+// ---- Stateless anti-amplification cookies
+
+const COOKIE_ROTATE: Duration = Duration::from_secs(120);
+
+/// Rotating stateless cookie secret (current + previous 2-minute window)
+pub struct CookieSecret {
+    current: [u8; 32],
+    previous: [u8; 32],
+    rotated: Instant,
+}
+
+impl Drop for CookieSecret {
+    fn drop(&mut self) {
+        zeroize_array(&mut self.current);
+        zeroize_array(&mut self.previous);
+    }
+}
+
+impl CookieSecret {
+    pub fn new(now: Instant, rng: &mut Random) -> Self {
+        let cur: [u8; 32] = rng.bytes();
+        CookieSecret {
+            current: cur,
+            previous: cur,
+            rotated: now,
+        }
+    }
+
+    pub fn maybe_rotate(&mut self, now: Instant, rng: &mut Random) {
+        if now.saturating_duration_since(self.rotated) >= COOKIE_ROTATE {
+            self.previous = self.current;
+            self.current = rng.bytes();
+            self.rotated = now;
+        }
+    }
+
+    pub fn make(&self, from: PathAddr, sender: u32) -> Option<[u8; 16]> {
+        let ip = from.udp_ip_bytes()?;
+        Some(noise::cookie(&self.current, &ip, sender))
+    }
+
+    pub fn verify(&self, from: PathAddr, sender: u32, given: &[u8; 16]) -> bool {
+        let Some(ip) = from.udp_ip_bytes() else {
+            return true;
+        };
+        if given == &[0u8; 16] {
+            return false;
+        }
+        let a = noise::cookie(&self.current, &ip, sender);
+        let b = noise::cookie(&self.previous, &ip, sender);
+        ct_eq_16(given, &a) || ct_eq_16(given, &b)
+    }
+}
+
+fn ct_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+// ---- Frames
 
 pub const F_PADDING: u8 = 0;
 pub const F_PING: u8 = 1;
@@ -348,7 +684,8 @@ pub fn parse_frames(b: &[u8]) -> R<Vec<Frame<'_>>> {
                 for _ in 0..count {
                     let gap = r.varint()?;
                     let len = r.varint()?;
-                    let hi = prev_lo.checked_sub(gap + 2).ok_or(Short)?;
+                    let step = gap.checked_add(2).ok_or(Short)?;
+                    let hi = prev_lo.checked_sub(step).ok_or(Short)?;
                     let lo = hi.checked_sub(len).ok_or(Short)?;
                     ranges.push((hi, lo));
                     prev_lo = lo;
@@ -405,60 +742,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn packets() {
-        let m1 = [7u8; MSG1];
-        let b = init(5, &m1);
-        assert_eq!(
-            parse_packet(&b),
-            Some(Packet::Init {
-                sender: 5,
-                msg1: &m1
-            })
-        );
-        let b = relay_init(5, &[3; 8], &m1);
-        assert_eq!(
-            parse_packet(&b),
-            Some(Packet::RelayInit {
-                sender: 5,
-                hint: [3; 8],
-                msg1: &m1
-            })
-        );
-        assert_eq!(parse_packet(&b[..b.len() - 1]), None);
-        let m2 = [8u8; MSG2];
-        let b = resp(1, 2, &m2);
-        assert_eq!(
-            parse_packet(&b),
-            Some(Packet::Resp {
-                sender: 1,
-                receiver: 2,
-                msg2: &m2
-            })
-        );
-        let mut b = data_header(9, 77).to_vec();
-        b.extend_from_slice(&[0; 20]);
-        match parse_packet(&b) {
-            Some(Packet::Data {
-                receiver: 9,
-                counter: 77,
-                ciphertext,
-                ..
-            }) => assert_eq!(ciphertext.len(), 20),
-            p => panic!("{p:?}"),
+    fn packets_and_fragments() {
+        let big = vec![7u8; 4736];
+        let pkts = init_packets(Suite::Pq1024, 5, [9; 16], &big);
+        assert_eq!(pkts.len(), 5);
+        assert!(pkts.iter().all(|p| p.len() <= MAX_PACKET));
+        let mut re = Reassembler::new();
+        let now = Instant::now();
+        let from = PathAddr::Udp("1.2.3.4:5".parse().unwrap());
+        let mut done = None;
+        for p in pkts.iter().rev() {
+            match parse_packet(p).unwrap() {
+                Packet::Init {
+                    suite,
+                    sender,
+                    cookie,
+                    frag_idx,
+                    frag_cnt,
+                    payload,
+                } => {
+                    assert_eq!((suite, sender, cookie), (Suite::Pq1024, 5, [9; 16]));
+                    done = re.push(
+                        now,
+                        FragKey {
+                            from,
+                            kind: INIT,
+                            suite,
+                            sender,
+                            receiver: 0,
+                            step: 1,
+                        },
+                        frag_idx,
+                        frag_cnt,
+                        payload,
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
         }
-        let b = probe([1; 8]);
-        assert_eq!(b.len(), PROBE_LEN);
-        assert_eq!(parse_packet(&b), Some(Packet::Probe { nonce: [1; 8] }));
-        let a = "1.2.3.4:5".parse().unwrap();
+        assert_eq!(done.unwrap(), big);
+
+        let rpkts = relay_init_packets(Suite::Pq768, 7, &[3; 8], [1; 16], &vec![2u8; 1184]);
+        assert_eq!(rpkts.len(), 2);
+        assert!(rpkts.iter().all(|p| p.len() <= MAX_PACKET));
+
+        let resp = resp_packets(Suite::Pq1024, 1, 2, 2, &vec![8u8; 3168]);
+        assert_eq!(resp.len(), 3);
+        assert!(resp.iter().all(|p| p.len() <= MAX_PACKET));
+
+        let ck = cookie_packet(42, [5; 16]);
         assert_eq!(
-            parse_packet(&probe_reply([2; 8], a)),
-            Some(Packet::ProbeReply {
-                nonce: [2; 8],
-                addr: Some(a)
+            parse_packet(&ck),
+            Some(Packet::Cookie {
+                receiver: 42,
+                cookie: [5; 16]
             })
         );
-        assert_eq!(parse_packet(&[INIT, 0, 0]), None);
-        assert_eq!(parse_packet(&[99]), None);
+
+        let mut rng = Random::new([4; 32]);
+        let cs = CookieSecret::new(now, &mut rng);
+        let c = cs.make(from, 99).unwrap();
+        assert!(cs.verify(from, 99, &c));
+        assert!(!cs.verify(from, 100, &c));
+        assert!(!cs.verify(from, 99, &[0; 16]));
     }
 
     #[test]
@@ -507,7 +853,6 @@ mod tests {
         assert_eq!(parse_frames(&b).unwrap(), frames);
         assert!(parse_frames(&[F_STREAM, 1, 0, 10, 1]).is_err());
         assert!(parse_frames(&[0, 1]).is_err());
-        // garbage never panics
         let mut x = 12345u32;
         for len in 0..200 {
             let g: Vec<u8> = (0..len)

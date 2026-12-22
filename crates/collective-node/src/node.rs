@@ -17,7 +17,7 @@ use mio::{Events, Interest, Poll, Token, Waker};
 use collective::cert::{Membership, Role};
 use collective::codec::canonical;
 use collective::core::{self, Core, CoreEvent, Saved, Transmit};
-use collective::keys::{Identity, PublicKey};
+use collective::keys::{Identity, KeyId};
 use collective::session::Session;
 use collective::stream::Read as StreamRead;
 use collective::wire::PathAddr;
@@ -86,7 +86,7 @@ impl Config {
 /// A member at the other end
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
-    pub key: PublicKey,
+    pub key: KeyId,
     pub name: String,
 }
 
@@ -100,7 +100,7 @@ pub struct Incoming {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerStatus {
     pub name: String,
-    pub key: PublicKey,
+    pub key: KeyId,
     /// registered at the relay
     pub online: bool,
     /// the path of the session, if there is one
@@ -112,7 +112,7 @@ pub struct PeerStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub name: String,
-    pub key: PublicKey,
+    pub key: KeyId,
     pub port: u16,
     pub relay: bool,
     pub endpoints: Vec<String>,
@@ -180,7 +180,7 @@ impl Shared {
 pub struct Node {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
-    key: PublicKey,
+    key: KeyId,
     name: String,
     role: Role,
     port: u16,
@@ -191,11 +191,13 @@ impl Node {
     pub fn start(config: Config) -> Result<Node> {
         let poll = Poll::new()?;
         let waker = Waker::new(poll.registry(), WAKER)?;
-        let saved = config
-            .state
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok());
+        let saved = match &config.state {
+            Some(p) => match crate::fsec::read_private(p).map_err(Error::Config)? {
+                Some(b) => serde_json::from_slice::<Saved>(&b).ok(),
+                None => None,
+            },
+            None => None,
+        };
         // the port asked for, else the one of last time (peers and NATs
         // may still know it), else any
         let last = saved.as_ref().and_then(|s| s.port);
@@ -277,7 +279,7 @@ impl Node {
         })
     }
 
-    pub fn key(&self) -> PublicKey {
+    pub fn key(&self) -> KeyId {
         self.key
     }
 
@@ -414,11 +416,11 @@ impl Stream {
         let deadline = Instant::now() + timeout;
         let mut s = self.shared.lock();
         loop {
-            if s.sent {
-                return Ok(());
-            }
             if let Some(e) = &s.error {
                 return Err(Error::Closed(e.clone()));
+            }
+            if s.sent {
+                return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -692,7 +694,7 @@ struct Runtime {
     core: Core,
     shared: Arc<Shared>,
     streams: HashMap<StreamKey, Arc<StreamShared>>,
-    waiting: HashMap<PublicKey, Vec<Waiter>>,
+    waiting: HashMap<KeyId, Vec<Waiter>>,
     unresolved: Vec<(String, String, mpsc::Sender<Result<Stream>>, Instant)>,
     config: Config,
     next_netif: Instant,
@@ -1024,18 +1026,19 @@ impl Runtime {
     }
 
     fn status(&self) -> Status {
-        let sessions: HashMap<PublicKey, &Session> =
+        let sessions: HashMap<KeyId, &Session> =
             self.core.peer_sessions().into_iter().collect();
         let mut peers: Vec<PeerStatus> = self
             .core
             .members
             .values()
-            .filter(|m| m.cert.key != self.core.key())
+            .filter(|m| m.cert.key_id() != self.core.key())
             .map(|m| {
-                let s = sessions.get(&m.cert.key);
+                let key = m.cert.key_id();
+                let s = sessions.get(&key);
                 PeerStatus {
                     name: m.cert.name.clone(),
-                    key: m.cert.key,
+                    key,
                     online: m.online,
                     path: s.map(|s| s.path),
                     rtt: s.and_then(|s| {
@@ -1104,7 +1107,6 @@ impl Runtime {
                             st.error
                                 .get_or_insert_with(|| format!("session closed: {why}"));
                         }
-                        st.sent = true;
                         s.cv.notify_all();
                     }
                 }
@@ -1145,14 +1147,14 @@ impl Runtime {
         self.waiting.retain(|_, ws| !ws.is_empty());
     }
 
-    fn peer_of(&self, key: &PublicKey) -> Peer {
+    fn peer_of(&self, key: &KeyId) -> Peer {
         Peer {
             key: *key,
             name: self.core.member_name(key).unwrap_or("?").to_string(),
         }
     }
 
-    fn open(&mut self, now: Instant, key: PublicKey, service: &str) -> Result<Stream> {
+    fn open(&mut self, now: Instant, key: KeyId, service: &str) -> Result<Stream> {
         let idx = self
             .core
             .ready(&key)
@@ -1302,7 +1304,11 @@ impl Runtime {
             }
             let h = st.header.as_ref().unwrap();
             if !h.is_empty() && h.len() == 1 + h[0] as usize {
-                incoming = Some(String::from_utf8_lossy(&h[1..]).into_owned());
+                if h[0] == 0 {
+                    st.released = true;
+                } else {
+                    incoming = Some(String::from_utf8_lossy(&h[1..]).into_owned());
+                }
                 st.header = None;
             } else if st.eof || st.error.is_some() {
                 // gone before it said what for

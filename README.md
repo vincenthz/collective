@@ -17,23 +17,31 @@ bytes, and stores what it has to keep, in its own event loop.
 with blocking calls and threads: sockets on a poll loop, streams as
 `Read`/`Write`, port mapping, the admins' operations over TCP.
 
-- **Roles**: each identity (an X25519 key) is a client or a service, as
-  its certificate says. Clients open sessions to services; services take
-  them, and open none. The relay's directory lists the services.
-- **Membership**: admins (Ed25519 keys) sign the certificates. The
-  collective's id is its founder's admin key; the admin list is a chain
-  from it, each list signed by an admin of the one before, and any admin
-  may change it. Removing an admin signs again what it signed, so its
-  clients and services stay in and its key can't let anyone else in.
+- **Crypto agility**: four suites (`classic25519`: X25519+Ed25519,
+  `classic448`: X448+Ed448, `pq768`: ML-KEM-768+ML-DSA-65, `pq1024`:
+  ML-KEM-1024+ML-DSA-87). Fixed 32-byte identifiers (BLAKE2b-256 hashes)
+  keep addresses, invites, and directory handles compact even for
+  post-quantum keys.
+- **Roles**: each identity is a client or a service, as its certificate
+  says. Clients open sessions to services; services take them, and open
+  none. The relay's directory lists the services.
+- **Membership**: admins sign the certificates. The collective's id is
+  its founder's 32-byte admin id; the admin list is a chain from it, each
+  list signed by an admin of the one before, and any admin may change it
+  (including migrating across signature suites, e.g. from Ed25519 to
+  Ed448 or ML-DSA-87). Removing an admin signs again what it signed, so
+  its clients and services stay in and its key can't let anyone else in.
   Revocation is a signed list that spreads through the relay and between
   members.
 - **Joining**: a certificate for the identity's key, signed by an admin
   and handed over by the application; an invite and an admin's approval;
   or, for an admin, a client certificate it signs itself.
-- **Sessions**: Noise IK (X25519, ChaCha20-Poly1305, BLAKE2s) between a
-  client and a service, and with the relay; multiplexed streams over UDP
-  with QUIC-like reliability (acks, loss recovery, NewReno, per-stream
-  flow control), TCP when UDP doesn't get through.
+- **Sessions**: Noise `IK`/`pqIK` between a client and a service and
+  `XX`/`pqXX` with the relay (ChaCha20-Poly1305, BLAKE2s/BLAKE2b), with
+  handshake fragmentation and stateless anti-amplification cookies over
+  UDP; multiplexed streams over UDP with QUIC-like reliability (acks,
+  loss recovery, NewReno, per-stream flow control), TCP when UDP doesn't
+  get through.
 - **Discovery**: the relay's directory (services' keys, names, endpoints:
   their local addresses, the address the relay sees, a port mapped on the
   router by PCP, NAT-PMP or UPnP); the endpoints remembered from before.
@@ -56,7 +64,10 @@ member can reach (a public address, port 7700 UDP and TCP):
 
 ```sh
 relay$ collective-relay keygen
-6nmsn-favee-ywbhm-...-aq
+classic25519  6nmsn-favee-ywbhm-...-aq
+classic448    ...
+pq768         ...
+pq1024        ...
 relay$ collective-relay add pggcm-ji7yl-cleyb-...-da    # a collective's id
 relay$ collective-relay run
 ```
@@ -102,12 +113,13 @@ The same, blocking. A collective, and its founder's client:
 ```rust
 use collective_node::admin::Admin;
 use collective_node::os::random;
-use collective::{AdminKey, Identity, RelayAddr};
+use collective::{AdminKey, Identity, RelayAddr, Suite};
 
 let relay: RelayAddr = "6nmsn-favee-ywbhm-...-aq@relay.example.org:7700".parse()?;
-let key = AdminKey::generate(random());  // keep it: it is the founder's
-let id = key.collective();               // the relay operator `add`s it
-let admin = Admin::new(key, id, relay.clone(), Identity::generate(random()));
+let suite = Suite::Classic25519;          // or Classic448, Pq768, Pq1024
+let key = AdminKey::generate(suite, random());  // keep it: it is the founder's
+let id = key.collective();                      // the relay operator `add`s it
+let admin = Admin::new(key, id, relay.clone(), Identity::generate(suite, random()));
 let membership = admin.own_client("laptop")?;   // a client signed by itself
 ```
 
@@ -166,7 +178,7 @@ service is the service's business: `Incoming::peer` says who it is.
 - `crates/collective`: the protocol, sans-IO. Time is a parameter (an
   `Instant` for timers, unix ms for signing and checking certificates);
   random bytes are given as arrays, or a 32-byte seed for what keeps
-  running (`random::Random`, BLAKE2s with fast key erasure).
+  running (`random::Random`, BLAKE2b with fast key erasure).
   - `session`: one encrypted session: packets and frames, reliability,
     streams, the paths to the peer and the choice between them.
   - `core`: a client or a service: its sessions with the relay and its
@@ -234,7 +246,7 @@ mapping.
 
 - Several relays: one for now, though the directory leaves room for a home
   relay per member.
-- Re-handshakes on a timer, cookies against init floods.
+- Re-handshakes on a timer.
 - Connection-level flow control and pacing.
 - Hard NATs (symmetric on both sides): that goes through the relay. There
   is no birthday probing.

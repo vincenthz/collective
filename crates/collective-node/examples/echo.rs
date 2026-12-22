@@ -4,21 +4,8 @@
 //! `member.json` (its membership), `state.json` (what its node remembers)
 //! and, for an admin, `admin.key`.
 //!
-//! ```text
-//! echo found RELAY NAME            a new collective, founded here: an admin
-//!                                  and its own client NAME; prints the id
-//!                                  the relay must serve
-//! echo invite client|service NAME  (an admin) an invite for NAME
-//! echo join INVITE NAME            waits for an admin to approve
-//! echo pending                     (an admin) the join requests
-//! echo approve NAME                (an admin)
-//! echo revoke NAME                 (an admin)
-//! echo services                    the services, as the relay lists them
-//! echo serve                       (a service) echo what clients send
-//! echo send NAME                   (a client) a line to service NAME
-//! ```
-//!
-//! `cargo run -p collective-node --example echo -- serve`, and so on.
+//! Set `COLLECTIVE_SUITE` (`classic25519`, `classic448`, `pq768`, `pq1024`)
+//! when founding a collective; joining automatically uses the invite's suite.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -26,20 +13,28 @@ use std::thread;
 use std::time::Duration;
 
 use collective::cert::{Cert, Role, Trust};
-use collective::{AdminKey, Identity, Invite, Membership, RelayAddr, Result};
+use collective::{AdminKey, Identity, Invite, KeyId, Membership, RelayAddr, Result, Suite};
 use collective_node::admin::{self, Admin, INVITE_TTL};
-use collective_node::files::{load_admin_key, load_identity, load_membership, save_admin_key, save_identity, save_membership};
+use collective_node::files::{
+    load_admin_key, load_identity, load_membership, save_admin_key, save_identity, save_membership,
+};
 use collective_node::os::{now_ms, random};
 use collective_node::{Config, Node};
 
 fn main() -> Result<()> {
     let dir = PathBuf::from(
-        std::env::var_os("COLLECTIVE_DIR").expect("COLLECTIVE_DIR: where this app keeps its files"),
+        std::env::var_os("COLLECTIVE_DIR")
+            .expect("COLLECTIVE_DIR: where this app keeps its files"),
     );
+    let suite: Suite = std::env::var("COLLECTIVE_SUITE")
+        .ok()
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(Suite::Classic25519);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["found", relay, name] => found(&dir, relay, name),
+        ["found", relay, name] => found(&dir, suite, relay, name),
         ["invite", role, name] => {
             let role: Role = role.parse()?;
             println!("{}", admin(&dir)?.invite(role, Some(name), INVITE_TTL)?);
@@ -47,8 +42,9 @@ fn main() -> Result<()> {
         }
         ["join", invite, name] => {
             let invite: Invite = invite.parse()?;
-            let me = identity(&dir)?;
-            let waiting = |k: &collective::PublicKey| println!("waiting for an admin to approve {name} ({k})");
+            let me = identity(&dir, invite.suite)?;
+            let waiting =
+                |k: &KeyId| println!("waiting for an admin to approve {name} ({k})");
             let m = admin::join(&me, &invite, name, &waiting, Duration::from_secs(24 * 3600))?;
             save_membership(&m, &dir.join("member.json"))?;
             println!("{name} is a {} of {}", m.cert()?.role, m.collective);
@@ -56,7 +52,7 @@ fn main() -> Result<()> {
         }
         ["pending"] => {
             for p in admin(&dir)?.pending()? {
-                println!("{} {} {}", p.name, p.role, p.key);
+                println!("{} {} {}", p.name, p.role, p.key.id());
             }
             Ok(())
         }
@@ -71,10 +67,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         ["services"] => {
-            let (me, m) = (load_identity(&dir.join("key"))?, load_membership(&dir.join("member.json"))?);
+            let (me, m) = (
+                load_identity(&dir.join("key"))?,
+                load_membership(&dir.join("member.json"))?,
+            );
             for (cert, member) in admin::services(&me, &m)? {
                 let on = if member.online { "online" } else { "offline" };
-                println!("{} {} {on}", cert.name, cert.key);
+                println!("{} {} {on}", cert.name, cert.key_id());
             }
             Ok(())
         }
@@ -96,39 +95,47 @@ fn main() -> Result<()> {
     }
 }
 
-/// The founder needs no relay to sign its own client: the chain is only
-/// itself so far
-fn found(dir: &Path, relay: &str, name: &str) -> Result<()> {
+fn found(dir: &Path, suite: Suite, relay: &str, name: &str) -> Result<()> {
     let relay: RelayAddr = relay.parse()?;
-    let key = AdminKey::generate(random());
-    let me = Identity::generate(random());
+    let key = AdminKey::generate(suite, random());
+    let me = Identity::generate(suite, random());
     let c = key.collective();
-    let cert = Cert::sign(&key, c, Role::Client, me.public, name, 0, now_ms())?;
+    let cert = Cert::sign(&key, c, Role::Client, me.public.clone(), name, 0, now_ms())?;
     save_admin_key(&key, &dir.join("admin.key"), false)?;
     save_identity(&me, &dir.join("key"), false)?;
-    save_membership(&Membership::new(&cert, relay, &Trust::new(c)), &dir.join("member.json"))?;
-    println!("collective {c}: the relay serves it with `collective-relay add {c}`");
+    save_membership(
+        &Membership::new(&cert, relay, &Trust::new(key.public.clone())),
+        &dir.join("member.json"),
+    )?;
+    println!("collective {c} ({suite}): the relay serves it with `collective-relay add {c}`");
     Ok(())
 }
 
-/// This app's identity, made the first time
-fn identity(dir: &Path) -> Result<Identity> {
+fn identity(dir: &Path, suite: Suite) -> Result<Identity> {
     let path = dir.join("key");
     if !path.exists() {
-        save_identity(&Identity::generate(random()), &path, false)?;
+        save_identity(&Identity::generate(suite, random()), &path, false)?;
     }
     load_identity(&path)
 }
 
-/// The admin, from its key and the membership of its own client
 fn admin(dir: &Path) -> Result<Admin> {
     let key = load_admin_key(&dir.join("admin.key"))?;
     let m = load_membership(&dir.join("member.json"))?;
-    Ok(Admin::new(key, m.collective, m.relay, load_identity(&dir.join("key"))?))
+    Ok(Admin::with_founder(
+        key,
+        m.collective,
+        m.founder,
+        m.relay,
+        load_identity(&dir.join("key"))?,
+    ))
 }
 
 fn start(dir: &Path) -> Result<Node> {
-    let mut config = Config::new(load_identity(&dir.join("key"))?, load_membership(&dir.join("member.json"))?);
+    let mut config = Config::new(
+        load_identity(&dir.join("key"))?,
+        load_membership(&dir.join("member.json"))?,
+    );
     config.state = Some(dir.join("state.json"));
     config.port = 0;
     Node::start(config)

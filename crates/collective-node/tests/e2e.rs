@@ -1,12 +1,15 @@
-//! A relay, an admin's client, services and clients on this machine:
-//! joining with an invite and an admin's approval, or with a certificate
-//! alone; streams from clients to services, directly and through the
-//! relay, moving from the relay to a direct path; what may not talk to
-//! what; revocation; a second admin who removes the founder, whose
-//! certificates are signed again. Then a second collective (another
-//! app's) on the same relay, its members on the same machine: apart from
-//! the first. No files but the nodes' state: keys and memberships are in
-//! memory, as an application that keeps them its own way would have them.
+//! End-to-end integration tests across all four crypto suites
+//! (`Classic25519`, `Classic448`, `Pq768`, `Pq1024`):
+//!
+//! - a real multi-suite relay, admins, services and clients on localhost;
+//! - joining by invite + admin approval, by certificate alone, and as an admin's
+//!   own client;
+//! - streams over direct UDP (with path upgrade from relay) and relay-only;
+//! - fragmented PQ handshakes + stateless anti-amplification cookies over UDP;
+//! - access control, revocation, and admin handover (including cross-suite
+//!   Ed25519 -> Ed448 / ML-DSA-87 admin migration);
+//! - multiple isolated collectives served by one relay (dynamic serve/unserve);
+//! - paginated `Directory` and `AdminOp::State` responses exceeding `PAGE_BUDGET`.
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -16,13 +19,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use collective::cert::Role;
-use collective::keys::{AdminKey, CollectiveId, Identity};
+use collective::control::{AdminOp, FromRelay};
+use collective::keys::{AdminKey, CollectiveId, Identity, Suite};
 use collective::wire::PathAddr;
 use collective::{Membership, RelayAddr};
 use collective_node::admin::{self, Admin};
-use collective_node::os::{now_ms, random};
 use collective_node::node::{Config, Node};
-use collective_relay::Relay;
+use collective_node::os::{now_ms, random};
+use collective_node::rpc::RelayClient;
+use collective_relay::{Relay, RelayKeys};
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("collective-e2e-{}-{name}", std::process::id()));
@@ -58,19 +63,44 @@ fn start(member: &Member, name: &'static str, direct: bool) -> Node {
     Node::start(config(member, name, direct)).unwrap()
 }
 
+fn pick_port() -> u16 {
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap().port()
+}
+
+fn relay_addr_for(keys: &RelayKeys, suite: Suite, port: u16) -> RelayAddr {
+    RelayAddr {
+        key: keys.id(suite).unwrap(),
+        addr: format!("127.0.0.1:{port}"),
+    }
+}
+
 /// A new collective served by `relay`: its founder's admin key
-fn founder(relay: &RelayAddr) -> Admin {
-    let key = AdminKey::generate(random());
+fn founder(relay: &RelayAddr, admin_suite: Suite, member_suite: Suite) -> Admin {
+    let key = AdminKey::generate(admin_suite, random());
     let c = key.collective();
-    Admin::new(key, c, relay.clone(), Identity::generate(random()))
+    Admin::new(
+        key,
+        c,
+        relay.clone(),
+        Identity::generate(member_suite, random()),
+    )
 }
 
 /// `name` joins as a `role` with an invite, the admin approves it
 fn join(admin: &Admin, role: Role, name: &str) -> Member {
-    let invite = admin.invite(role, Some(name), Duration::from_secs(60)).unwrap();
-    let me = Identity::generate(random());
+    let suite = admin.me.suite();
+    let invite = admin
+        .invite_suite(suite, role, Some(name), Duration::from_secs(60))
+        .unwrap();
+    // Verify text encoding round-trip (compact 32-byte IDs for all suites)
+    let encoded = invite.to_string();
+    let decoded: collective::Invite = encoded.parse().unwrap();
+    assert_eq!(decoded, invite);
+
+    let me = Identity::generate(suite, random());
     let (i, n) = (me.clone(), name.to_string());
-    let t = thread::spawn(move || admin::join(&i, &invite, &n, &|_| {}, Duration::from_secs(30)));
+    let t = thread::spawn(move || admin::join(&i, &decoded, &n, &|_| {}, Duration::from_secs(30)));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let p = admin.pending().unwrap();
@@ -153,23 +183,15 @@ fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
 
 #[test]
 fn collective_end_to_end() {
-    let relay_key = Identity::generate(random());
-
-    // the relay's address is known before the collective: bind it first
-    // on a port picked here, then make the collective and start it
-    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let relay_addr = RelayAddr {
-        key: relay_key.public,
-        addr: format!("127.0.0.1:{port}"),
-    };
-    let first = founder(&relay_addr);
+    let relay_keys = RelayKeys::generate(random());
+    let port = pick_port();
+    let relay_addr = relay_addr_for(&relay_keys, Suite::Classic25519, port);
+    let first = founder(&relay_addr, Suite::Classic25519, Suite::Classic25519);
     let relay = Relay::start(collective_relay::Config {
-        key: relay_key,
+        keys: relay_keys.clone(),
         collectives: vec![first.collective],
         listen: vec![format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap()],
-        state: Some(tmp("relay").join("state.json")),
+        state: Some(tmp("relay-classic")),
         log: Some(Arc::new(|m: &str| eprintln!("[relay] {m}"))),
     })
     .unwrap();
@@ -208,32 +230,34 @@ fn collective_end_to_end() {
     assert_eq!(path_to(&c, "a"), Some(PathAddr::Relay));
 
     // many streams at once
-    let handles: Vec<_> = (0..8)
-        .map(|_| {
+    thread::scope(|s| {
+        for _ in 0..8 {
             let b = &b;
-            thread::scope(|s| s.spawn(move || echo(b, "a", 100_000)).join().unwrap())
-        })
-        .collect();
-    drop(handles);
+            s.spawn(move || echo(b, "a", 100_000));
+        }
+    });
 
     // by key too
     echo(&b, &a.key().to_string(), 1000);
 
-    // nobody by that name; a client isn't one to reach; a service opens
-    // nothing
+    // nobody by that name; a client isn't one to reach; a service opens nothing
     assert!(b.connect("nobody", "echo").is_err());
     assert!(b.connect("c", "echo").is_err());
     assert!(b.connect(&c.key().to_string(), "echo").is_err());
     assert!(a.connect("a", "echo").is_err());
 
     // a service let in with a certificate for its key, nothing else
-    let id_d = Identity::generate(random());
-    let cert_d = first.certify(Role::Service, id_d.public, "d", 0).unwrap();
+    let id_d = Identity::generate(Suite::Classic25519, random());
+    let cert_d = first
+        .certify(Role::Service, id_d.public.clone(), "d", 0)
+        .unwrap();
     let trust = first.state().unwrap().trust;
     let md = (id_d, Membership::new(&cert_d, relay_addr.clone(), &trust));
     let d = Arc::new(start(&md, "d", true));
     echo_server(d.clone());
-    wait_for("d registered", Duration::from_secs(10), || d.status().unwrap().relay);
+    wait_for("d registered", Duration::from_secs(10), || {
+        d.status().unwrap().relay
+    });
     echo(&b, "d", 10_000);
 
     // the admin's own client
@@ -251,19 +275,24 @@ fn collective_end_to_end() {
     // a second admin, who removes the founder: what the founder signed is
     // signed again by the second, and still works; the founder can't do
     // anything now
-    let second = Admin::new(
-        AdminKey::generate(random()),
+    let second = Admin::with_founder(
+        AdminKey::generate(Suite::Classic25519, random()),
         first.collective,
+        first.key.public.clone(),
         relay_addr.clone(),
-        Identity::generate(random()),
+        Identity::generate(Suite::Classic25519, random()),
     );
-    first.add_admin(second.key.public).unwrap();
-    second.remove_admin(first.key.public).unwrap();
+    first.add_admin(second.key.public.clone()).unwrap();
+    second.remove_admin(first.key.id).unwrap();
     assert!(first.invite(Role::Client, None, Duration::from_secs(60)).is_err());
     let st = second.state().unwrap();
     assert_eq!(st.trust.admins_seq(), 2);
-    for cert in st.certs.iter().filter(|c| st.trust.check(c, now_ms()).is_ok()) {
-        assert_eq!(cert.signer, second.key.public, "{} not signed again", cert.name);
+    for cert in st
+        .certs
+        .iter()
+        .filter(|c| st.trust.check(c, now_ms()).is_ok())
+    {
+        assert_eq!(cert.signer, second.key.id, "{} not signed again", cert.name);
     }
     // the sessions signed by the founder went; they come again
     let retry = |n: &Node, to: &str| {
@@ -281,12 +310,16 @@ fn collective_end_to_end() {
 
     // another app: its own collective, its own admin, served by the same
     // relay from now on; its members run next to those of the first
-    // the same names: each collective has its own
-    let other = founder(&relay_addr);
+    let other = founder(&relay_addr, Suite::Classic25519, Suite::Classic25519);
     let cx = other.collective;
-    assert!(!answers(&relay_addr, &cx), "the relay answers for a collective it doesn't serve");
+    assert!(
+        !answers(&relay_addr, &cx, Suite::Classic25519),
+        "the relay answers for a collective it doesn't serve"
+    );
     relay.serve(cx);
-    wait_for("the second collective served", Duration::from_secs(5), || answers(&relay_addr, &cx));
+    wait_for("the second collective served", Duration::from_secs(5), || {
+        answers(&relay_addr, &cx, Suite::Classic25519)
+    });
     let mx = join(&other, Role::Service, "a");
     let my = join(&other, Role::Client, "b");
     let x = Arc::new(start(&mx, "x", true));
@@ -305,35 +338,317 @@ fn collective_end_to_end() {
     assert!(y.connect(&a.key().to_string(), "echo").is_err());
     assert!(b.connect(&x.key().to_string(), "echo").is_err());
     let names = |n: &Node| -> Vec<String> {
-        let mut v: Vec<String> = n.status().unwrap().peers.into_iter().map(|p| p.key.to_string()).collect();
+        let mut v: Vec<String> = n
+            .status()
+            .unwrap()
+            .peers
+            .into_iter()
+            .map(|p| p.key.to_string())
+            .collect();
         v.sort();
         v
     };
-    assert!(!names(&y).contains(&a.key().to_string()) && !names(&y).contains(&b.key().to_string()));
+    assert!(
+        !names(&y).contains(&a.key().to_string()) && !names(&y).contains(&b.key().to_string())
+    );
     assert!(!names(&b).contains(&x.key().to_string()));
     // the first collective still works
     echo(&b, "a", 10_000);
 
     // no longer served: its sessions with the relay end
     relay.unserve(cx);
-    wait_for("the second collective's relay sessions gone", Duration::from_secs(10), || {
-        !x.status().unwrap().relay && !y.status().unwrap().relay
-    });
+    wait_for(
+        "the second collective's relay sessions gone",
+        Duration::from_secs(10),
+        || !x.status().unwrap().relay && !y.status().unwrap().relay,
+    );
     assert!(a.status().unwrap().relay);
 
     drop((y, x, e, ad, d, c, b, a));
     drop(relay);
 }
 
-/// Whether the relay answers an init for `collective`
-fn answers(relay: &RelayAddr, collective: &CollectiveId) -> bool {
-    use collective::noise::{self, Initiating, Kind};
-    let me = Identity::generate(random());
-    let (msg1, _) = Initiating::start(&me, &relay.key, &noise::prologue(Kind::Relay, collective), random()).unwrap();
+#[test]
+fn all_suites_end_to_end() {
+    let relay_keys = RelayKeys::generate(random());
+    let port = pick_port();
+
+    // One relay serving four collectives simultaneously: one per suite
+    let admins: Vec<(Suite, Admin)> = Suite::ALL
+        .iter()
+        .map(|&suite| {
+            let raddr = relay_addr_for(&relay_keys, suite, port);
+            (suite, founder(&raddr, suite, suite))
+        })
+        .collect();
+
+    let relay = Relay::start(collective_relay::Config {
+        keys: relay_keys.clone(),
+        collectives: admins.iter().map(|(_, a)| a.collective).collect(),
+        listen: vec![format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap()],
+        state: Some(tmp("relay-all-suites")),
+        log: Some(Arc::new(|m: &str| eprintln!("[relay-all] {m}"))),
+    })
+    .unwrap();
+
+    for (suite, admin) in &admins {
+        let raddr = relay_addr_for(&relay_keys, *suite, port);
+        // Exercises direct UDP Resp for classic suites and stateless Cookie + fragmented Resp for PQ suites
+        assert!(
+            answers(&raddr, &admin.collective, *suite),
+            "relay did not answer for suite {suite}"
+        );
+
+        let m_svc = join(admin, Role::Service, "svc");
+        let m_dir = join(admin, Role::Client, "dir");
+        let m_rel = join(admin, Role::Client, "rel");
+
+        let tag_svc: &'static str = Box::leak(format!("svc-{suite}").into_boxed_str());
+        let tag_dir: &'static str = Box::leak(format!("dir-{suite}").into_boxed_str());
+        let tag_rel: &'static str = Box::leak(format!("rel-{suite}").into_boxed_str());
+
+        let svc = Arc::new(start(&m_svc, tag_svc, true));
+        echo_server(svc.clone());
+        let cli_dir = start(&m_dir, tag_dir, true);
+        let cli_rel = start(&m_rel, tag_rel, false);
+
+        wait_for("registrations", Duration::from_secs(15), || {
+            [&*svc, &cli_dir, &cli_rel]
+                .iter()
+                .all(|n| n.status().unwrap().relay)
+        });
+
+        let dir_names: Vec<String> = admin::services(&m_dir.0, &m_dir.1)
+            .unwrap()
+            .into_iter()
+            .map(|(c, _)| c.name)
+            .collect();
+        assert_eq!(dir_names, vec!["svc".to_string()]);
+
+        // Direct path (exercises fragmented pqIK + Cookie over loopback UDP for PQ suites)
+        echo(&cli_dir, "svc", 512 << 10);
+        wait_for("direct path", Duration::from_secs(15), || {
+            path_to(&cli_dir, "svc").is_some_and(|p| p.is_direct())
+        });
+
+        // Relay-only path (exercises forwarding of fragmented pqIK over relay datagrams)
+        echo(&cli_rel, "svc", 256 << 10);
+        assert_eq!(path_to(&cli_rel, "svc"), Some(PathAddr::Relay));
+
+        // Revocation cuts off the client on every suite
+        admin.revoke("rel").unwrap();
+        wait_for("rel cut off", Duration::from_secs(10), || {
+            path_to(&svc, "rel").is_none()
+        });
+        assert!(cli_rel.connect("svc", "echo").is_err());
+
+        drop((cli_rel, cli_dir, svc));
+    }
+
+    drop(relay);
+}
+
+#[test]
+fn cross_suite_admin_migration() {
+    let relay_keys = RelayKeys::generate(random());
+    let port = pick_port();
+
+    // Collective founded by an Ed25519 admin, with Pq768 members
+    let raddr = relay_addr_for(&relay_keys, Suite::Pq768, port);
+    let founder_admin = founder(&raddr, Suite::Classic25519, Suite::Pq768);
+    let relay = Relay::start(collective_relay::Config {
+        keys: relay_keys.clone(),
+        collectives: vec![founder_admin.collective],
+        listen: vec![format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap()],
+        state: Some(tmp("relay-migration")),
+        log: Some(Arc::new(|m: &str| eprintln!("[relay-mig] {m}"))),
+    })
+    .unwrap();
+
+    let m_svc = join(&founder_admin, Role::Service, "svc");
+    let m_cli = join(&founder_admin, Role::Client, "cli");
+    let svc = Arc::new(start(&m_svc, "mig-svc", true));
+    echo_server(svc.clone());
+    let cli = start(&m_cli, "mig-cli", true);
+
+    wait_for("registrations", Duration::from_secs(15), || {
+        svc.status().unwrap().relay && cli.status().unwrap().relay
+    });
+    echo(&cli, "svc", 64 << 10);
+
+    // Ed25519 founder adds an Ed448 admin, who adds an ML-DSA-87 admin,
+    // who removes the Ed25519 founder and re-signs every Pq768 member cert with ML-DSA-87!
+    let ed448_admin = Admin::with_founder(
+        AdminKey::generate(Suite::Classic448, random()),
+        founder_admin.collective,
+        founder_admin.key.public.clone(),
+        raddr.clone(),
+        Identity::generate(Suite::Pq768, random()),
+    );
+    let mldsa_admin = Admin::with_founder(
+        AdminKey::generate(Suite::Pq1024, random()),
+        founder_admin.collective,
+        founder_admin.key.public.clone(),
+        raddr.clone(),
+        Identity::generate(Suite::Pq768, random()),
+    );
+
+    founder_admin.add_admin(ed448_admin.key.public.clone()).unwrap();
+    ed448_admin.add_admin(mldsa_admin.key.public.clone()).unwrap();
+    mldsa_admin.remove_admin(founder_admin.key.id).unwrap();
+
+    // Ed25519 founder is locked out now
+    assert!(
+        founder_admin
+            .invite(Role::Client, None, Duration::from_secs(60))
+            .is_err()
+    );
+    let st = mldsa_admin.state().unwrap();
+    assert_eq!(st.trust.admins_seq(), 3);
+    for cert in st
+        .certs
+        .iter()
+        .filter(|c| st.trust.check(c, now_ms()).is_ok())
+    {
+        assert_eq!(cert.signer, mldsa_admin.key.id);
+    }
+
+    // Existing members receive their ML-DSA-87 re-signed certs and reconnect
+    wait_for("reconnected after migration", Duration::from_secs(15), || {
+        cli.connect("svc", "echo").is_ok()
+    });
+    echo(&cli, "svc", 64 << 10);
+
+    // A brand-new Pq768 client joins via an invite from the ML-DSA-87 admin,
+    // verifying the entire mixed-suite chain (Ed25519 -> Ed448 -> ML-DSA-87)
+    let m_new = join(&mldsa_admin, Role::Client, "newcli");
+    let new_cli = start(&m_new, "mig-new", true);
+    wait_for("newcli registered", Duration::from_secs(15), || {
+        new_cli.status().unwrap().relay
+    });
+    echo(&new_cli, "svc", 64 << 10);
+
+    drop((new_cli, cli, svc));
+    drop(relay);
+}
+
+#[test]
+fn paginated_directory_and_state() {
+    let relay_keys = RelayKeys::generate(random());
+    let port = pick_port();
+    let raddr = relay_addr_for(&relay_keys, Suite::Pq1024, port);
+    let admin = founder(&raddr, Suite::Pq1024, Suite::Pq1024);
+
+    let relay = Relay::start(collective_relay::Config {
+        keys: relay_keys.clone(),
+        collectives: vec![admin.collective],
+        listen: vec![format!("127.0.0.1:{port}").parse::<SocketAddr>().unwrap()],
+        state: Some(tmp("relay-paginated")),
+        log: None,
+    })
+    .unwrap();
+
+    // Each Pq1024 cert is ~6.3 KiB (ML-KEM-1024 pk + ML-DSA-87 sig).
+    // 95 services => ~600 KiB > PAGE_BUDGET (512 KiB), forcing multi-page
+    // responses for both AdminOp::State and ToRelay::Directory.
+    const COUNT: usize = 95;
+    let trust = admin.state().unwrap().trust;
+    let mut last_member: Option<(Identity, Membership)> = None;
+    for i in 0..COUNT {
+        let id = Identity::generate(Suite::Pq1024, random());
+        let name = format!("svc-{i:03}");
+        let cert = admin
+            .certify(Role::Service, id.public.clone(), &name, 0)
+            .unwrap();
+        let membership = Membership::new(&cert, raddr.clone(), &trust);
+        // Register the service cert into the relay via Directory { cert }
+        let mut c = RelayClient::connect(&id, &raddr, &admin.collective).unwrap();
+        c.request(|req_id| {
+            collective::admin::directory(req_id, &cert, Some(&membership.founder), 0)
+        })
+        .unwrap();
+        last_member = Some((id, membership));
+    }
+
+    // Confirm raw first page of AdminOp::State has more == true
+    let mut c = RelayClient::connect(&admin.me, &raddr, &admin.collective).unwrap();
+    match c
+        .admin(&admin.key, admin.founder.as_ref(), &AdminOp::State { cursor: 0 })
+        .unwrap()
+    {
+        FromRelay::AdminOk { more, certs, .. } => {
+            assert!(more, "expected AdminOp::State to paginate across multiple pages");
+            assert!(certs.len() < COUNT);
+        }
+        other => panic!("unexpected AdminOp::State reply: {other:?}"),
+    }
+
+    // Confirm high-level Admin::state() reassembles all COUNT certs
+    let st = admin.state().unwrap();
+    assert_eq!(st.certs.len(), COUNT);
+
+    // Confirm raw first page of Directory has more == true
+    let (id, membership) = last_member.unwrap();
+    let cert = membership.cert().unwrap();
+    let mut c = RelayClient::connect(&id, &raddr, &admin.collective).unwrap();
+    match c
+        .request(|req_id| {
+            collective::admin::directory(req_id, &cert, Some(&membership.founder), 0)
+        })
+        .unwrap()
+    {
+        FromRelay::Directory { more, members, .. } => {
+            assert!(more, "expected Directory to paginate across multiple pages");
+            assert!(members.len() < COUNT);
+        }
+        other => panic!("unexpected Directory reply: {other:?}"),
+    }
+
+    // Confirm high-level admin::services() fetches and verifies all COUNT services
+    let svcs = admin::services(&id, &membership).unwrap();
+    assert_eq!(svcs.len(), COUNT);
+
+    drop(relay);
+}
+
+/// Whether the relay answers an init for `collective` on `suite`
+/// (handling stateless anti-amplification cookies for fragmented PQ inits)
+fn answers(relay: &RelayAddr, collective: &CollectiveId, suite: Suite) -> bool {
+    use collective::noise::{self, Kind, RelayInitiator};
+    use collective::wire::{self, Packet};
+
+    let me = Identity::generate(suite, random());
+    let (msg1, _) = RelayInitiator::start(
+        &me,
+        relay.key,
+        &noise::prologue(Kind::Relay, suite, collective),
+        random(),
+    )
+    .unwrap();
     let hint = noise::relay_hint(&relay.key, collective);
     let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
-    s.send_to(&collective::wire::relay_init(1, &hint, &msg1), &relay.addr).unwrap();
-    let mut buf = [0; 1500];
-    s.recv(&mut buf).is_ok_and(|n| matches!(collective::wire::parse_packet(&buf[..n]), Some(collective::wire::Packet::Resp { .. })))
+    s.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+
+    let mut cookie = [0u8; 16];
+    for _attempt in 0..2 {
+        for pkt in wire::relay_init_packets(suite, 1, &hint, cookie, &msg1) {
+            s.send_to(&pkt, &relay.addr).unwrap();
+        }
+        let mut buf = [0u8; 1500];
+        let Ok(n) = s.recv(&mut buf) else {
+            return false;
+        };
+        match wire::parse_packet(&buf[..n]) {
+            Some(Packet::Resp { step: 2, .. }) => return true,
+            Some(Packet::Cookie {
+                receiver: 1,
+                cookie: c,
+            }) => {
+                // Fragmented PQ init received a stateless cookie challenge; resend with cookie
+                cookie = c;
+            }
+            _ => return false,
+        }
+    }
+    false
 }

@@ -11,9 +11,11 @@ license = "MIT OR Apache-2.0"
 collective = { path = "crates/collective" }
 collective-node = { path = "crates/collective-node" }
 collective-relay = { path = "crates/collective-relay" }
-# blake2s: relay hints, invite token hashes, admin list hashes
-cryptoxide = { version = "0.6.8", default-features = false, features = ["blake2"] }
-# Noise IK / N, X25519, Ed25519
+# blake2s/blake2b/shake256: relay hints, invite token hashes, admin list hashes, Ed448
+cryptoxide = { version = "0.6.8", default-features = false, features = ["blake2", "sha3"] }
+# Curve448 Edwards arithmetic for Ed448
+eccoxide = "0.6.1"
+# Noise IK / XX / pqIK / pqXX, X25519, X448, Ed25519, ML-KEM, ML-DSA
 hiss = "0.5.4"
 libc = "0.2.191"
 mio = { version = "1.1", features = ["os-poll", "net"] }

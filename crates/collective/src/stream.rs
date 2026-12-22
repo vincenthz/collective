@@ -168,10 +168,14 @@ pub enum Read {
     Reset(u64),
 }
 
+/// Maximum out-of-order pending chunks per stream
+const MAX_PENDING_CHUNKS: usize = 1024;
+
 #[derive(Debug, Default)]
 pub struct RecvHalf {
-    /// out of order, by offset
+    /// out of order, non-overlapping, by offset
     pending: BTreeMap<u64, Vec<u8>>,
+    pending_bytes: usize,
     /// in order, for the reader
     ready: VecDeque<u8>,
     /// all bytes before this one received
@@ -217,12 +221,39 @@ impl RecvHalf {
         let off = off + skip as u64;
         let data = &data[skip..];
         if !data.is_empty() {
-            let keep = match self.pending.get(&off) {
-                Some(old) => old.len() < data.len(),
-                None => true,
-            };
-            if keep {
-                self.pending.insert(off, data.to_vec());
+            // Trim any overlap with existing pending segments so pending_bytes
+            // never exceeds the receive window (prevents overlapping-chunk OOM).
+            let mut seg_off = off;
+            let mut seg_data = data;
+            while !seg_data.is_empty() {
+                // Skip overlap with a preceding segment
+                if let Some((&po, pd)) = self.pending.range(..=seg_off).next_back() {
+                    let pe = po + pd.len() as u64;
+                    if pe > seg_off {
+                        let advance = ((pe - seg_off) as usize).min(seg_data.len());
+                        seg_off += advance as u64;
+                        seg_data = &seg_data[advance..];
+                        continue;
+                    }
+                }
+                // Limit before the next segment if it overlaps the tail
+                let take = match self.pending.range(seg_off..).next() {
+                    Some((&no, _)) if no < seg_off + seg_data.len() as u64 => {
+                        (no - seg_off) as usize
+                    }
+                    _ => seg_data.len(),
+                };
+                if take > 0 {
+                    if self.pending.len() >= MAX_PENDING_CHUNKS
+                        || self.pending_bytes + take > WINDOW as usize
+                    {
+                        return Err(FlowError);
+                    }
+                    self.pending.insert(seg_off, seg_data[..take].to_vec());
+                    self.pending_bytes += take;
+                    seg_off += take as u64;
+                    seg_data = &seg_data[take..];
+                }
             }
         }
         while let Some((&o, _)) = self.pending.first_key_value() {
@@ -230,6 +261,7 @@ impl RecvHalf {
                 break;
             }
             let d = self.pending.pop_first().unwrap().1;
+            self.pending_bytes -= d.len();
             let e = o + d.len() as u64;
             if e > self.next {
                 self.ready.extend(&d[(self.next - o) as usize..]);
@@ -290,6 +322,7 @@ impl RecvHalf {
     pub fn do_stop(&mut self) {
         self.stopped = true;
         self.pending.clear();
+        self.pending_bytes = 0;
         self.ready.clear();
     }
 }

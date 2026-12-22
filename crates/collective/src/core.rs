@@ -1,8 +1,9 @@
 //! A member's node, sans I/O: a client's or a service's sessions with its
 //! peers (a client opens them to services; a service takes them from
-//! clients) and with the relay, the handshakes, the directory, what it
-//! trusts (the admin chain, the revocation list), its endpoints. The
-//! runtime feeds it packets and time, and sends what it gives back.
+//! clients) and with the relay, the handshakes (`IK`/`pqIK` with peers,
+//! `XX`/`pqXX` with the relay), stateless cookies, handshake fragmentation,
+//! the directory, what it trusts (the admin chain, the revocation list), and
+//! its endpoints.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -12,13 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::cert::{Cert, Crl, Membership, Role, Trust};
 use crate::codec::canonical;
-use crate::control::{self, Decoder, Endpoint, FromRelay, Member, PeerMsg, ToRelay};
-use crate::keys::{Identity, PublicKey};
+use crate::control::{
+    ControlQueue, Decoder, Endpoint, FromRelay, Member, PeerMsg, ToRelay,
+};
+use crate::keys::{AdminPublicKey, Identity, KeyId, Suite};
+use crate::noise::{self, Kind, PeerInitiator, RelayInitStep, RelayInitiator};
 use crate::random::{Random, SEED};
-use crate::noise::{self, Initiating, Kind};
 use crate::session::{CONTROL, Event, Origin, Session};
 use crate::stream::Read;
-use crate::wire::{self, MAX_PACKET, MAX_RELAY_PACKET, Packet, PathAddr};
+use crate::wire::{
+    self, CookieSecret, FragKey, MAX_PACKET, MAX_RELAY_PACKET, Packet, PathAddr, Reassembler,
+};
 use crate::{Error, Result};
 
 const HANDSHAKE_RETRY: Duration = Duration::from_secs(1);
@@ -29,9 +34,14 @@ const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const PROBE_EVERY: Duration = Duration::from_secs(20);
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
 const SEEN_INIT: Duration = Duration::from_secs(10);
+const RECHECK_EVERY: Duration = Duration::from_secs(30);
 const MAX_REMEMBERED: usize = 8;
-/// Inits answered per peer key per second at most
+/// Inits answered per peer id per second at most
 const INIT_RATE: usize = 8;
+const MAX_PEER_CONNS: usize = 1024;
+const MAX_UNVERIFIED_CONNS: usize = 64;
+const COOKIE_THRESHOLD: usize = 16;
+const MAX_SEEN_INITS: usize = 4096;
 
 const FORWARD_TO: u8 = 1;
 const FORWARDED_FROM: u8 = 2;
@@ -63,17 +73,17 @@ pub enum Transmit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     /// A verified session with the peer: streams can be opened
-    Ready(PublicKey),
+    Ready(KeyId),
     /// No session could be made
-    Unreachable(PublicKey, String),
+    Unreachable(KeyId, String),
     /// The session `index` with the peer is gone
-    SessionClosed(u32, PublicKey, String),
+    SessionClosed(u32, KeyId, String),
     /// The peer opened stream `id` on session `index`
     StreamOpened(u32, u64),
     /// The relay registration: up or down (and why)
     Relay(bool, String),
     /// The session's path changed
-    Path(PublicKey, PathAddr),
+    Path(KeyId, PathAddr),
     /// Something worth a line in a log
     Log(String),
 }
@@ -92,35 +102,58 @@ pub struct MemberInfo {
 struct Conn {
     session: Session,
     kind: Kind,
+    ctrl_out: ControlQueue,
     decoder: Decoder,
     verified: bool,
-    /// streams the peer opened before its hello checked
-    early: Vec<u64>,
-    /// its hello, until the admin lists it names come
+    /// whether we have sent our `Hello` on this peer session
+    hello_sent: bool,
+    /// peer's hello, deferred until the admin lists it names arrive
     deferred: Option<PeerMsg>,
 }
 
-struct PendingInit {
+struct PendingPeerInit {
     index: u32,
-    hs: Initiating,
-    packet: Vec<u8>,
+    suite: Suite,
+    hs: PeerInitiator,
+    msg1: Vec<u8>,
+    cookie: [u8; 16],
+}
+
+struct PendingRelayInit {
+    index: u32,
+    suite: Suite,
+    hint: [u8; 8],
+    hs: RelayInitiator,
+    msg1: Vec<u8>,
+    cookie: [u8; 16],
+    /// cached msg3 packets for retransmission while awaiting pqXX msg4
+    msg3_pkts: Option<(PathAddr, Vec<Vec<u8>>)>,
 }
 
 #[derive(Default)]
 struct Peer {
     /// the established session
     session: Option<u32>,
-    inits: Vec<PendingInit>,
+    inits: Vec<PendingPeerInit>,
     /// when we started trying, the next retry, the TCP attempts
     trying: Option<(Instant, Instant, bool)>,
     answered: VecDeque<Instant>,
+}
+
+impl Peer {
+    fn is_idle(&self) -> bool {
+        self.session.is_none()
+            && self.inits.is_empty()
+            && self.trying.is_none()
+            && self.answered.is_empty()
+    }
 }
 
 struct Relay {
     addr: crate::cert::RelayAddr,
     resolved: Vec<SocketAddr>,
     conn: Option<u32>,
-    inits: Vec<PendingInit>,
+    inits: Vec<PendingRelayInit>,
     attempt: Option<Instant>,
     tcp: Option<SocketAddr>,
     next_attempt: Instant,
@@ -141,6 +174,9 @@ pub struct Saved {
     /// our certificate, if it was signed again since the membership's
     #[serde(default)]
     pub cert: Option<String>,
+    /// the founder's signing public key
+    #[serde(default)]
+    pub founder: Option<AdminPublicKey>,
     /// the admin lists after the founder's
     #[serde(default)]
     pub admins: Vec<String>,
@@ -164,12 +200,14 @@ pub struct Core {
     cert: Cert,
     config: Config,
     trust: Trust,
-    pub members: HashMap<PublicKey, MemberInfo>,
+    pub members: HashMap<KeyId, MemberInfo>,
     conns: HashMap<u32, Conn>,
-    peers: HashMap<PublicKey, Peer>,
+    peers: HashMap<KeyId, Peer>,
     relay: Relay,
-    /// inits answered lately, by the initiator's ephemeral key
+    /// inits answered lately, by msg1 dedup hash
     seen_inits: HashMap<[u8; 32], Instant>,
+    reassembler: Reassembler,
+    cookies: CookieSecret,
     local: Vec<IpAddr>,
     reflexive: BTreeMap<bool, SocketAddr>,
     mapped: Option<SocketAddr>,
@@ -182,10 +220,11 @@ pub struct Core {
     /// the relay's directory came (names can be looked up)
     synced: bool,
     /// every name seen, for messages about identities gone
-    names: HashMap<PublicKey, String>,
+    names: HashMap<KeyId, String>,
     random: Random,
     /// the wall clock at an instant: unix time is that plus the time since
     clock: (Instant, u64),
+    next_recheck: Instant,
 }
 
 impl Core {
@@ -212,9 +251,6 @@ impl Core {
                 "the membership's certificate is another collective's".into(),
             ));
         }
-        // whether its signer is still an admin, the relay and the peers
-        // tell (they may know more of the admin chain)
-        // port 0: ours
         let advertised = config
             .advertise
             .iter()
@@ -226,6 +262,8 @@ impl Core {
                 }
             })
             .collect();
+        let mut random = Random::new(seed);
+        let cookies = CookieSecret::new(now, &mut random);
         let mut core = Core {
             trust: membership.trust(),
             members: HashMap::new(),
@@ -247,6 +285,8 @@ impl Core {
                 probes: Vec::new(),
             },
             seen_inits: HashMap::new(),
+            reassembler: Reassembler::new(),
+            cookies,
             local: Vec::new(),
             reflexive: BTreeMap::new(),
             mapped: None,
@@ -258,8 +298,9 @@ impl Core {
             revoked: false,
             synced: false,
             names: HashMap::new(),
-            random: Random::new(seed),
+            random,
             clock: (now, unix_ms),
+            next_recheck: now + RECHECK_EVERY,
             config,
             cert: cert.clone(),
             me,
@@ -279,6 +320,10 @@ impl Core {
         ms + now.saturating_duration_since(at).as_millis() as u64
     }
 
+    pub fn suite(&self) -> Suite {
+        self.me.suite()
+    }
+
     pub fn role(&self) -> Role {
         self.cert.role
     }
@@ -287,8 +332,9 @@ impl Core {
         &self.trust
     }
 
-    pub fn key(&self) -> PublicKey {
-        self.me.public
+    /// This identity's 32-byte key identifier
+    pub fn key(&self) -> KeyId {
+        self.me.id
     }
 
     pub fn name(&self) -> &str {
@@ -305,9 +351,28 @@ impl Core {
         !self.synced && !self.relay.replaced && !self.revoked
     }
 
+    fn alloc_index(&mut self) -> u32 {
+        loop {
+            let idx = self.random.u32();
+            if idx != 0
+                && !self.conns.contains_key(&idx)
+                && !self.relay.inits.iter().any(|p| p.index == idx)
+                && !self
+                    .peers
+                    .values()
+                    .any(|p| p.inits.iter().any(|x| x.index == idx))
+            {
+                return idx;
+            }
+        }
+    }
+
     // ---- what is kept between runs
 
     pub fn load_saved(&mut self, now: Instant, saved: Saved) {
+        if let Some(f) = saved.founder {
+            let _ = self.trust.set_founder(f);
+        }
         self.trust.load_chain(&saved.admins);
         if let Some(c) = saved
             .crl
@@ -315,10 +380,12 @@ impl Core {
         {
             let _ = self.trust.set_crl(c);
         }
+        let unix_ms = self.unix_ms(now);
         if let Some(c) = saved.cert.and_then(|c| Cert::from_base64(&c).ok())
             && c.key == self.me.public
-            && c.issued_ms > self.cert.issued_ms
-            && self.trust.check(&c, self.unix_ms(now)).is_ok()
+            && c.role == self.cert.role
+            && (c.issued_ms > self.cert.issued_ms || self.trust.check(&self.cert, unix_ms).is_err())
+            && self.trust.check(&c, unix_ms).is_ok()
         {
             self.cert = c.clone();
             self.learn(now, c, Vec::new(), false);
@@ -327,10 +394,10 @@ impl Core {
             let Ok(cert) = Cert::from_base64(&m.cert) else {
                 continue;
             };
-            if cert.role != Role::Service || self.trust.check(&cert, self.unix_ms(now)).is_err() {
+            if cert.role != Role::Service || self.trust.check(&cert, unix_ms).is_err() {
                 continue;
             }
-            let key = cert.key;
+            let key = cert.key_id();
             self.learn(now, cert, parse_endpoints(&m.endpoints), false);
             if let Some(info) = self.members.get_mut(&key) {
                 info.remembered = m.remembered.iter().filter_map(|a| a.parse().ok()).collect();
@@ -351,12 +418,13 @@ impl Core {
         Some(Saved {
             port: Some(self.config.port),
             cert: Some(self.cert.to_base64()),
+            founder: self.trust.founder().cloned(),
             admins: self.trust.chain_base64(),
             crl: self.trust.crl().map(|c| c.to_base64()),
             members: self
                 .members
                 .values()
-                .filter(|m| m.cert.key != self.me.public && m.cert.role == Role::Service)
+                .filter(|m| m.cert.key_id() != self.me.id && m.cert.role == Role::Service)
                 .map(|m| SavedMember {
                     cert: m.cert.to_base64(),
                     endpoints: m
@@ -375,18 +443,24 @@ impl Core {
 
     // ---- the directory
 
-    fn learn(&mut self, now: Instant, cert: Cert, endpoints: Vec<(SocketAddr, Origin)>, online: bool) {
-        let key = cert.key;
+    fn learn(
+        &mut self,
+        now: Instant,
+        cert: Cert,
+        endpoints: Vec<(SocketAddr, Origin)>,
+        online: bool,
+    ) {
+        let key = cert.key_id();
         self.names.insert(key, cert.name.clone());
-        // a name now another key's: that one is gone
-        let stale: Vec<PublicKey> = self
+        let stale: Vec<KeyId> = self
             .members
             .values()
-            .filter(|m| m.cert.name == cert.name && m.cert.role == cert.role && m.cert.key != key)
-            .map(|m| m.cert.key)
+            .filter(|m| m.cert.name == cert.name && m.cert.role == cert.role && m.cert.key_id() != key)
+            .map(|m| m.cert.key_id())
             .collect();
         for k in stale {
-            if self.members[&k].cert.issued_ms < cert.issued_ms {
+            let old = &self.members[&k].cert;
+            if old.issued_ms < cert.issued_ms || (old.issued_ms == cert.issued_ms && k < key) {
                 self.members.remove(&k);
             }
         }
@@ -407,13 +481,13 @@ impl Core {
         self.add_candidates(key, now);
     }
 
-    /// A service by name or key
-    pub fn lookup(&self, who: &str) -> Result<PublicKey> {
+    /// A service by name or 32-byte key id
+    pub fn lookup(&self, who: &str) -> Result<KeyId> {
         let service = |m: &&MemberInfo| m.cert.role == Role::Service;
         if let Some(m) = self.members.values().filter(service).find(|m| m.cert.name == who) {
-            return Ok(m.cert.key);
+            return Ok(m.cert.key_id());
         }
-        if let Ok(k) = who.parse::<PublicKey>()
+        if let Ok(k) = who.parse::<KeyId>()
             && self.members.get(&k).filter(service).is_some()
         {
             return Ok(k);
@@ -421,7 +495,7 @@ impl Core {
         Err(Error::Unknown(who.to_string()))
     }
 
-    pub fn member_name(&self, k: &PublicKey) -> Option<&str> {
+    pub fn member_name(&self, k: &KeyId) -> Option<&str> {
         self.members
             .get(k)
             .map(|m| m.cert.name.as_str())
@@ -429,7 +503,7 @@ impl Core {
     }
 
     /// Where to try a peer directly
-    fn candidates(&self, key: &PublicKey) -> Vec<(SocketAddr, Origin)> {
+    fn candidates(&self, key: &KeyId) -> Vec<(SocketAddr, Origin)> {
         let mut out = Vec::new();
         if !self.config.direct {
             return out;
@@ -440,13 +514,12 @@ impl Core {
         }
         out.sort();
         out.dedup_by_key(|(a, _)| *a);
-        // can't reach ourselves: our own addresses are no candidates
         let own = self.endpoints();
         out.retain(|(a, _)| !own.iter().any(|e| e.addr == a.to_string()) && usable(a));
         out
     }
 
-    fn add_candidates(&mut self, key: PublicKey, now: Instant) {
+    fn add_candidates(&mut self, key: KeyId, now: Instant) {
         let Some(idx) = self.peers.get(&key).and_then(|p| p.session) else {
             return;
         };
@@ -461,6 +534,9 @@ impl Core {
     // ---- our endpoints
 
     pub fn endpoints(&self) -> Vec<Endpoint> {
+        if !self.config.direct {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for ip in &self.local {
             out.push(Endpoint {
@@ -491,6 +567,9 @@ impl Core {
     }
 
     pub fn set_local_addrs(&mut self, now: Instant, addrs: Vec<IpAddr>) {
+        if !self.config.direct {
+            return;
+        }
         if addrs != self.local {
             self.local = addrs;
             self.endpoints_changed(now);
@@ -498,6 +577,9 @@ impl Core {
     }
 
     pub fn set_mapped(&mut self, now: Instant, a: Option<SocketAddr>) {
+        if !self.config.direct {
+            return;
+        }
         if a != self.mapped {
             self.mapped = a;
             self.endpoints_changed(now);
@@ -551,7 +633,7 @@ impl Core {
 
     /// Makes sure a session with `who` is coming: [`CoreEvent::Ready`] when
     /// it can be used (at once if it is), or [`CoreEvent::Unreachable`]
-    pub fn connect(&mut self, now: Instant, who: &str) -> Result<PublicKey> {
+    pub fn connect(&mut self, now: Instant, who: &str) -> Result<KeyId> {
         if self.revoked {
             return Err(Error::Refused("this identity was revoked".into()));
         }
@@ -559,11 +641,18 @@ impl Core {
             return Err(Error::Refused("a service opens no streams".into()));
         }
         let key = self.lookup(who)?;
-        if key == self.me.public {
+        if key == self.me.id {
             return Err(Error::Config("that's this identity".into()));
         }
         if self.trust.revoked(&key) {
             return Err(Error::Refused(format!("{who} is revoked")));
+        }
+        let peer_suite = self.members[&key].cert.key.suite();
+        if peer_suite != self.me.suite() {
+            return Err(Error::Config(format!(
+                "{who} uses suite {peer_suite}, this identity uses {}",
+                self.me.suite()
+            )));
         }
         if self.ready(&key).is_some() {
             self.events.push_back(CoreEvent::Ready(key));
@@ -580,7 +669,7 @@ impl Core {
     }
 
     /// The verified session with `key`
-    pub fn ready(&self, key: &PublicKey) -> Option<u32> {
+    pub fn ready(&self, key: &KeyId) -> Option<u32> {
         let idx = self.peers.get(key)?.session?;
         self.conns
             .get(&idx)
@@ -588,24 +677,47 @@ impl Core {
         Some(idx)
     }
 
-    fn initiate(&mut self, key: PublicKey) {
-        let prologue = noise::prologue(Kind::Peer, &self.trust.collective);
-        let Some((msg1, hs)) = Initiating::start(&self.me, &key, &prologue, self.random.bytes()) else {
+    fn initiate(&mut self, key: KeyId) {
+        let Some(peer_pk) = self.members.get(&key).map(|m| m.cert.key.clone()) else {
             return;
         };
-        let index = self.random.u32();
-        let packet = wire::init(index, &msg1);
-        // on every path at once
-        if self.relay.registered {
-            self.forward(key, packet.clone());
+        let suite = self.me.suite();
+        if peer_pk.suite() != suite {
+            return;
         }
-        for (a, _) in self.candidates(&key) {
-            self.out.push_back(Transmit::Udp(a, packet.clone()));
-        }
+        let prologue = noise::prologue(Kind::Peer, suite, &self.trust.collective);
+        let Some((msg1, hs)) =
+            PeerInitiator::start(&self.me, &peer_pk, &prologue, self.random.bytes())
+        else {
+            return;
+        };
+        let index = self.alloc_index();
+        let cookie = [0u8; 16];
+        self.send_peer_init(key, suite, index, cookie, &msg1);
         let peer = self.peers.entry(key).or_default();
-        peer.inits.push(PendingInit { index, hs, packet });
+        peer.inits.push(PendingPeerInit {
+            index,
+            suite,
+            hs,
+            msg1,
+            cookie,
+        });
         if peer.inits.len() > 4 {
             peer.inits.remove(0);
+        }
+    }
+
+    fn send_peer_init(&mut self, key: KeyId, suite: Suite, index: u32, cookie: [u8; 16], msg1: &[u8]) {
+        let pkts = wire::init_packets(suite, index, cookie, msg1);
+        if self.relay.registered {
+            for p in &pkts {
+                self.forward(key, p.clone());
+            }
+        }
+        for (a, _) in self.candidates(&key) {
+            for p in &pkts {
+                self.out.push_back(Transmit::Udp(a, p.clone()));
+            }
         }
     }
 
@@ -613,15 +725,13 @@ impl Core {
         if self.relay.replaced {
             return;
         }
-        // looked up again at every attempt (the relay may move); an
-        // address needs no lookup
         if let Ok(a) = self.relay.addr.addr.parse::<SocketAddr>() {
             self.relay.resolved = vec![canonical(a)];
             self.relay_init(now);
         } else {
-            self.out.push_back(Transmit::Resolve(self.relay.addr.addr.clone()));
+            self.out
+                .push_back(Transmit::Resolve(self.relay.addr.addr.clone()));
         }
-        // the next attempt (also if the lookup is never answered)
         self.relay.next_attempt = now + self.relay.backoff;
     }
 
@@ -633,7 +743,6 @@ impl Core {
         if addrs.is_empty() {
             self.events
                 .push_back(CoreEvent::Relay(false, format!("can't resolve {host}")));
-            // the attempt stays as set when asked, waiting longer after
             self.relay.backoff = (self.relay.backoff * 2).min(RELAY_BACKOFF_MAX);
             return;
         }
@@ -642,22 +751,36 @@ impl Core {
     }
 
     fn relay_init(&mut self, now: Instant) {
-        let prologue = noise::prologue(Kind::Relay, &self.trust.collective);
+        let suite = self.me.suite();
+        let prologue = noise::prologue(Kind::Relay, suite, &self.trust.collective);
         let Some((msg1, hs)) =
-            Initiating::start(&self.me, &self.relay.addr.key, &prologue, self.random.bytes())
+            RelayInitiator::start(&self.me, self.relay.addr.key, &prologue, self.random.bytes())
         else {
             return;
         };
-        let index = self.random.u32();
+        let index = self.alloc_index();
         let hint = noise::relay_hint(&self.relay.addr.key, &self.trust.collective);
-        let packet = wire::relay_init(index, &hint, &msg1);
+        let cookie = [0u8; 16];
+        let pkts = wire::relay_init_packets(suite, index, &hint, cookie, &msg1);
         for a in self.relay.resolved.clone() {
-            self.out.push_back(Transmit::Udp(a, packet.clone()));
+            for p in &pkts {
+                self.out.push_back(Transmit::Udp(a, p.clone()));
+            }
         }
         if let Some(a) = self.relay.tcp {
-            self.out.push_back(Transmit::Tcp(a, packet.clone()));
+            for p in &pkts {
+                self.out.push_back(Transmit::Tcp(a, p.clone()));
+            }
         }
-        self.relay.inits.push(PendingInit { index, hs, packet });
+        self.relay.inits.push(PendingRelayInit {
+            index,
+            suite,
+            hint,
+            hs,
+            msg1,
+            cookie,
+            msg3_pkts: None,
+        });
         if self.relay.inits.len() > 4 {
             self.relay.inits.remove(0);
         }
@@ -691,7 +814,6 @@ impl Core {
                 ciphertext,
             } => {
                 if let Some(c) = self.conns.get_mut(&receiver) {
-                    // a relay session only from the relay, not forwarded
                     if c.kind == Kind::Relay && from == PathAddr::Relay {
                         return;
                     }
@@ -699,12 +821,24 @@ impl Core {
                     self.after_session(now, receiver);
                 }
             }
-            Packet::Init { sender, msg1 } => self.on_init(now, from, sender, msg1),
+            Packet::Init {
+                suite,
+                sender,
+                cookie,
+                frag_idx,
+                frag_cnt,
+                payload,
+            } => self.on_init(now, from, suite, sender, cookie, frag_idx, frag_cnt, payload),
             Packet::Resp {
+                suite,
                 sender,
                 receiver,
-                msg2,
-            } => self.on_resp(now, from, sender, receiver, msg2),
+                step,
+                frag_idx,
+                frag_cnt,
+                payload,
+            } => self.on_resp(now, from, suite, sender, receiver, step, frag_idx, frag_cnt, payload),
+            Packet::Cookie { receiver, cookie } => self.on_cookie(from, receiver, cookie),
             Packet::ProbeReply { nonce, addr } => {
                 if let Some(i) = self.relay.probes.iter().position(|n| *n == nonce) {
                     self.relay.probes.remove(i);
@@ -713,26 +847,113 @@ impl Core {
                     }
                 }
             }
-            // for relays
             Packet::Probe { .. } | Packet::RelayInit { .. } => {}
         }
     }
 
-    fn on_init(&mut self, now: Instant, from: PathAddr, sender: u32, msg1: &[u8; noise::MSG1]) {
-        let eph: [u8; 32] = msg1[..32].try_into().unwrap();
-        // a client takes no sessions: it opens them
-        if self.seen_inits.contains_key(&eph) || self.role() == Role::Client {
+    fn on_cookie(&mut self, from: PathAddr, receiver: u32, cookie: [u8; 16]) {
+        if let Some(p) = self.relay.inits.iter_mut().find(|p| p.index == receiver) {
+            if from == PathAddr::Relay {
+                return;
+            }
+            p.cookie = cookie;
+            let pkts = wire::relay_init_packets(p.suite, p.index, &p.hint, cookie, &p.msg1);
+            for pkt in pkts {
+                match from {
+                    PathAddr::Udp(a) => self.out.push_back(Transmit::Udp(a, pkt)),
+                    PathAddr::Tcp(a) => self.out.push_back(Transmit::Tcp(a, pkt)),
+                    PathAddr::Relay => {}
+                }
+            }
             return;
         }
-        let prologue = noise::prologue(Kind::Peer, &self.trust.collective);
-        let Some((peer, msg2, keys)) = noise::respond(&self.me, &prologue, msg1, self.random.bytes()) else {
+        let found = self.peers.iter_mut().find_map(|(&k, peer)| {
+            peer.inits
+                .iter_mut()
+                .find(|p| p.index == receiver)
+                .map(|p| {
+                    p.cookie = cookie;
+                    (k, p.suite, p.index, p.msg1.clone())
+                })
+        });
+        if let Some((key, suite, index, msg1)) = found {
+            for pkt in wire::init_packets(suite, index, cookie, &msg1) {
+                self.send_to(from, key, pkt);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_init(
+        &mut self,
+        now: Instant,
+        from: PathAddr,
+        suite: Suite,
+        sender: u32,
+        cookie: [u8; 16],
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &[u8],
+    ) {
+        // A client takes no sessions; suite must match ours
+        if self.role() == Role::Client || suite != self.me.suite() {
+            return;
+        }
+        let unverified = self
+            .conns
+            .values()
+            .filter(|c| c.kind == Kind::Peer && !c.verified)
+            .count();
+        // Stateless cookie gate over UDP for multi-fragment (PQ) inits or under load
+        if matches!(from, PathAddr::Udp(_))
+            && (frag_cnt > 1 || unverified >= COOKIE_THRESHOLD)
+            && !self.cookies.verify(from, sender, &cookie)
+        {
+            if frag_idx == 0
+                && let Some(c) = self.cookies.make(from, sender)
+                && let PathAddr::Udp(a) = from
+            {
+                self.out.push_back(Transmit::Udp(a, wire::cookie_packet(sender, c)));
+            }
+            return;
+        }
+        if self.conns.len() >= MAX_PEER_CONNS || unverified >= MAX_UNVERIFIED_CONNS {
+            return;
+        }
+        let Some(msg1) = self.reassembler.push(
+            now,
+            FragKey {
+                from,
+                kind: wire::INIT,
+                suite,
+                sender,
+                receiver: 0,
+                step: 1,
+            },
+            frag_idx,
+            frag_cnt,
+            payload,
+        ) else {
             return;
         };
-        self.seen_inits.insert(eph, now);
-        if peer == self.me.public || self.trust.revoked(&peer) {
+        let dedup = noise::msg1_dedup_key(&msg1);
+        if self.seen_inits.contains_key(&dedup) {
             return;
         }
-        let p = self.peers.entry(peer).or_default();
+        let prologue = noise::prologue(Kind::Peer, suite, &self.trust.collective);
+        let Some((peer_pk, msg2, keys)) =
+            noise::peer_respond(&self.me, &prologue, &msg1, self.random.bytes())
+        else {
+            return;
+        };
+        if self.seen_inits.len() < MAX_SEEN_INITS {
+            self.seen_inits.insert(dedup, now);
+        }
+        let peer_id = peer_pk.id();
+        if peer_id == self.me.id || self.trust.revoked(&peer_id) {
+            return;
+        }
+        let p = self.peers.entry(peer_id).or_default();
         while p
             .answered
             .front()
@@ -744,14 +965,14 @@ impl Core {
             return;
         }
         p.answered.push_back(now);
-        // both trying at once: the greater key answers
-        if !p.inits.is_empty() && self.me.public.0 < peer.0 {
+        // Simultaneous open tie-break
+        if !p.inits.is_empty() && self.me.id.0 < peer_id.0 {
             return;
         }
         p.inits.clear();
-        let index = self.random.u32();
+        let index = self.alloc_index();
         let mut session = Session::new(
-            peer,
+            peer_id,
             false,
             index,
             sender,
@@ -763,77 +984,112 @@ impl Core {
             self.random.fork(),
         );
         session.set_relay_ok(self.relay.registered, now);
-        let resp = wire::resp(index, sender, &msg2);
-        self.send_to(from, peer, resp);
+        for pkt in wire::resp_packets(suite, index, sender, 2, &msg2) {
+            self.send_to(from, peer_id, pkt);
+        }
+        // Deferred say_hello: we do NOT send our cert or endpoints until the
+        // initiator confirms the handshake and presents a valid certificate.
         self.conns.insert(
             index,
             Conn {
                 session,
                 kind: Kind::Peer,
+                ctrl_out: ControlQueue::default(),
                 decoder: Decoder::default(),
                 verified: false,
-                early: Vec::new(),
+                hello_sent: false,
                 deferred: None,
             },
         );
-        self.say_hello(index, now);
         self.after_session(now, index);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_resp(
         &mut self,
         now: Instant,
         from: PathAddr,
+        suite: Suite,
         sender: u32,
         receiver: u32,
-        msg2: &[u8; noise::MSG2],
+        step: u8,
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &[u8],
     ) {
-        // the relay's?
+        if suite != self.me.suite() {
+            return;
+        }
+        let Some(full) = self.reassembler.push(
+            now,
+            FragKey {
+                from,
+                kind: wire::RESP,
+                suite,
+                sender,
+                receiver,
+                step,
+            },
+            frag_idx,
+            frag_cnt,
+            payload,
+        ) else {
+            return;
+        };
+
+        // Relay handshake response (step 2 or step 4 of XX / pqXX)
         if let Some(i) = self.relay.inits.iter().position(|p| p.index == receiver) {
             if from == PathAddr::Relay {
                 return;
             }
-            let Some(keys) = self.relay.inits[i].hs.finish(msg2) else {
-                return;
-            };
-            self.relay.inits.clear();
-            self.relay.attempt = None;
-            let session = Session::new(
-                self.relay.addr.key,
-                true,
-                receiver,
-                sender,
-                keys,
-                from,
-                MAX_RELAY_PACKET,
-                false,
-                now,
-                self.random.fork(),
-            );
-            self.conns.insert(
-                receiver,
-                Conn {
-                    session,
-                    kind: Kind::Relay,
-                    decoder: Decoder::default(),
-                    verified: true,
-                    early: Vec::new(),
-                    deferred: None,
-                },
-            );
-            self.relay.conn = Some(receiver);
-            let id = self.relay_id();
-            let endpoints = self.endpoints();
-            self.sent_endpoints = endpoints.clone();
-            self.send_relay(
-                &ToRelay::Register {
-                    id,
-                    cert: self.cert.to_bytes(),
-                    admins: self.trust.admins_seq(),
-                    endpoints,
-                },
-                now,
-            );
+            match step {
+                2 => {
+                    if self.relay.inits[i].hs.awaiting_msg4() {
+                        return;
+                    }
+                    match self.relay.inits[i].hs.handle_msg2(&full) {
+                        Some(RelayInitStep::Done { msg3, keys }) => {
+                            let pkts = wire::resp_packets(suite, receiver, sender, 3, &msg3);
+                            for pkt in pkts {
+                                match from {
+                                    PathAddr::Udp(a) => self.out.push_back(Transmit::Udp(a, pkt)),
+                                    PathAddr::Tcp(a) => self.out.push_back(Transmit::Tcp(a, pkt)),
+                                    PathAddr::Relay => {}
+                                }
+                            }
+                            self.install_relay_session(now, from, receiver, sender, keys);
+                        }
+                        Some(RelayInitStep::NeedMsg4 { msg3 }) => {
+                            let pkts = wire::resp_packets(suite, receiver, sender, 3, &msg3);
+                            for pkt in &pkts {
+                                match from {
+                                    PathAddr::Udp(a) => {
+                                        self.out.push_back(Transmit::Udp(a, pkt.clone()))
+                                    }
+                                    PathAddr::Tcp(a) => {
+                                        self.out.push_back(Transmit::Tcp(a, pkt.clone()))
+                                    }
+                                    PathAddr::Relay => {}
+                                }
+                            }
+                            self.relay.inits[i].msg3_pkts = Some((from, pkts));
+                        }
+                        None => {}
+                    }
+                }
+                4 => {
+                    let Some(keys) = self.relay.inits[i].hs.handle_msg4(&full) else {
+                        return;
+                    };
+                    self.install_relay_session(now, from, receiver, sender, keys);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Peer handshake response (step 2 of IK / pqIK)
+        if step != 2 {
             return;
         }
         let Some((key, i)) = self.peers.iter().find_map(|(k, p)| {
@@ -845,7 +1101,7 @@ impl Core {
             return;
         };
         let peer = self.peers.get_mut(&key).unwrap();
-        let Some(keys) = peer.inits[i].hs.finish(msg2) else {
+        let Some(keys) = peer.inits[i].hs.finish(&full) else {
             return;
         };
         peer.inits.clear();
@@ -867,9 +1123,10 @@ impl Core {
             Conn {
                 session,
                 kind: Kind::Peer,
+                ctrl_out: ControlQueue::default(),
                 decoder: Decoder::default(),
                 verified: false,
-                early: Vec::new(),
+                hello_sent: false,
                 deferred: None,
             },
         );
@@ -878,8 +1135,59 @@ impl Core {
         self.after_session(now, receiver);
     }
 
+    fn install_relay_session(
+        &mut self,
+        now: Instant,
+        from: PathAddr,
+        receiver: u32,
+        sender: u32,
+        keys: noise::Keys,
+    ) {
+        self.relay.inits.clear();
+        self.relay.attempt = None;
+        let session = Session::new(
+            self.relay.addr.key,
+            true,
+            receiver,
+            sender,
+            keys,
+            from,
+            MAX_RELAY_PACKET,
+            false,
+            now,
+            self.random.fork(),
+        );
+        self.conns.insert(
+            receiver,
+            Conn {
+                session,
+                kind: Kind::Relay,
+                ctrl_out: ControlQueue::default(),
+                decoder: Decoder::default(),
+                verified: true,
+                hello_sent: true,
+                deferred: None,
+            },
+        );
+        self.relay.conn = Some(receiver);
+        let id = self.relay_id();
+        let endpoints = self.endpoints();
+        self.sent_endpoints = endpoints.clone();
+        let founder = self.trust.founder().map(AdminPublicKey::to_bytes);
+        self.send_relay(
+            &ToRelay::Register {
+                id,
+                cert: self.cert.to_bytes(),
+                admins: self.trust.admins_seq(),
+                founder,
+                endpoints,
+            },
+            now,
+        );
+    }
+
     /// `index` is now the session with `key`: an older one goes
-    fn install(&mut self, key: PublicKey, index: u32, now: Instant) {
+    fn install(&mut self, key: KeyId, index: u32, now: Instant) {
         let peer = self.peers.entry(key).or_default();
         let old = peer.session.replace(index);
         if let Some(old) = old
@@ -892,10 +1200,19 @@ impl Core {
     }
 
     fn say_hello(&mut self, index: u32, now: Instant) {
+        if let Some(c) = self.conns.get_mut(&index) {
+            if c.hello_sent {
+                return;
+            }
+            c.hello_sent = true;
+        } else {
+            return;
+        }
         let msg = PeerMsg::Hello {
             cert: self.cert.to_bytes(),
             crl: self.trust.crl_seq(),
             admins: self.trust.admins_seq(),
+            founder: self.trust.founder().map(AdminPublicKey::to_bytes),
             endpoints: self.endpoints(),
         };
         self.send_peer(index, &msg, now);
@@ -903,7 +1220,13 @@ impl Core {
 
     fn send_peer(&mut self, index: u32, msg: &PeerMsg, now: Instant) {
         if let Some(c) = self.conns.get_mut(&index) {
-            let _ = c.session.write(CONTROL, &control::encode(msg), now);
+            if !c.ctrl_out.enqueue(msg) {
+                c.session.close("control stream backlog");
+                return;
+            }
+            if !c.ctrl_out.flush(&mut c.session, now) {
+                c.session.close("control stream closed");
+            }
         }
     }
 
@@ -914,14 +1237,18 @@ impl Core {
 
     fn send_relay(&mut self, msg: &ToRelay, now: Instant) {
         if let Some(c) = self.relay.conn.and_then(|i| self.conns.get_mut(&i)) {
-            let _ = c
-                .session
-                .write(CONTROL, &control::encode(msg), now);
+            if !c.ctrl_out.enqueue(msg) {
+                c.session.close("control stream backlog");
+                return;
+            }
+            if !c.ctrl_out.flush(&mut c.session, now) {
+                c.session.close("control stream closed");
+            }
         }
     }
 
     /// A packet for `to`, through the relay
-    fn forward(&mut self, to: PublicKey, packet: Vec<u8>) {
+    fn forward(&mut self, to: KeyId, packet: Vec<u8>) {
         if let Some(c) = self.relay.conn.and_then(|i| self.conns.get_mut(&i)) {
             let mut d = vec![FORWARD_TO];
             d.extend_from_slice(&to.0);
@@ -930,7 +1257,7 @@ impl Core {
         }
     }
 
-    fn send_to(&mut self, path: PathAddr, peer: PublicKey, packet: Vec<u8>) {
+    fn send_to(&mut self, path: PathAddr, peer: KeyId, packet: Vec<u8>) {
         match path {
             PathAddr::Udp(a) => self.out.push_back(Transmit::Udp(a, packet)),
             PathAddr::Tcp(a) => self.out.push_back(Transmit::Tcp(a, packet)),
@@ -943,13 +1270,15 @@ impl Core {
         let Some(c) = self.conns.get_mut(&index) else {
             return;
         };
+        if !c.ctrl_out.flush(&mut c.session, now) {
+            c.session.close("control stream closed");
+        }
         let kind = c.kind;
         let peer = c.session.peer;
         let mut events = Vec::new();
         while let Some(e) = c.session.poll_event() {
             events.push(e);
         }
-        // the control stream
         let mut buf = vec![0; 65536];
         let mut broken = false;
         loop {
@@ -1002,7 +1331,7 @@ impl Core {
         }
     }
 
-    fn session_event(&mut self, now: Instant, index: u32, kind: Kind, peer: PublicKey, e: Event) {
+    fn session_event(&mut self, now: Instant, index: u32, kind: Kind, peer: KeyId, e: Event) {
         match e {
             Event::Confirmed => {
                 if kind == Kind::Peer {
@@ -1011,20 +1340,18 @@ impl Core {
             }
             Event::StreamOpened(id) => {
                 if let Some(c) = self.conns.get_mut(&index) {
-                    // the relay opens none, nor does a service to a client
-                    if kind == Kind::Relay || self.cert.role == Role::Client {
+                    // Nothing may open streams until verified (and only clients to services)
+                    if kind == Kind::Relay || self.cert.role == Role::Client || !c.verified {
                         c.session.stop(id, 1);
-                    } else if c.verified {
-                        self.events.push_back(CoreEvent::StreamOpened(index, id));
                     } else {
-                        c.early.push(id);
+                        self.events.push_back(CoreEvent::StreamOpened(index, id));
                     }
                 }
             }
             Event::Datagram(d) => {
                 if kind == Kind::Relay && d.len() > 33 && d[0] == FORWARDED_FROM {
                     let from: [u8; 32] = d[1..33].try_into().unwrap();
-                    self.handle_forwarded(now, PublicKey(from), &d[33..]);
+                    self.handle_forwarded(now, KeyId(from), &d[33..]);
                 }
             }
             Event::PathSeen(_) => {}
@@ -1049,8 +1376,7 @@ impl Core {
         }
     }
 
-    fn handle_forwarded(&mut self, now: Instant, from: PublicKey, packet: &[u8]) {
-        // a forwarded packet is one between members: not the relay's own
+    fn handle_forwarded(&mut self, now: Instant, from: KeyId, packet: &[u8]) {
         match wire::parse_packet(packet) {
             Some(Packet::Data { receiver, .. }) => {
                 if self
@@ -1061,9 +1387,9 @@ impl Core {
                     self.handle(now, PathAddr::Relay, packet);
                 }
             }
-            Some(Packet::Init { .. }) | Some(Packet::Resp { .. }) => {
-                self.handle(now, PathAddr::Relay, packet)
-            }
+            Some(Packet::Init { .. })
+            | Some(Packet::Resp { .. })
+            | Some(Packet::Cookie { .. }) => self.handle(now, PathAddr::Relay, packet),
             _ => {}
         }
     }
@@ -1079,54 +1405,70 @@ impl Core {
                 ref cert,
                 crl,
                 admins,
+                ref founder,
                 ref endpoints,
             } => {
                 if c.verified {
                     return;
                 }
                 let cert = match Cert::from_bytes(cert) {
-                    Ok(cert) if cert.key == peer => cert,
+                    Ok(cert) if cert.key_id() == peer => cert,
                     _ => {
                         c.session.close("not a certificate for this key");
                         return;
                     }
                 };
-                // a client and a service, nothing else
                 let wanted = match self.cert.role {
                     Role::Client => Role::Service,
                     Role::Service => Role::Client,
                 };
                 if cert.role != wanted {
-                    c.session.close(&format!("a {} can't talk to a {}", self.cert.role, cert.role));
+                    c.session
+                        .close(&format!("a {} can't talk to a {}", self.cert.role, cert.role));
                     return;
+                }
+                if let Some(fb) = founder
+                    && let Ok(fpk) = AdminPublicKey::from_bytes(fb)
+                {
+                    let _ = self.trust.set_founder(fpk);
                 }
                 if let Err(e) = self.trust.check(&cert, unix_ms) {
                     if admins > self.trust.admins_seq() && !self.trust.is_admin(&cert.signer) {
-                        // signed by an admin we don't know of yet: the
-                        // lists it has come next
-                        c.deferred = Some(m);
+                        // Signed by an admin we don't know yet: ask the peer for
+                        // the missing lists without revealing our cert/endpoints yet.
+                        let since = self.trust.admins_seq();
+                        if let Some(c) = self.conns.get_mut(&index) {
+                            c.deferred = Some(m);
+                        }
+                        self.send_peer(index, &PeerMsg::NeedAdmins { since }, now);
                         return;
                     }
-                    c.session.close(&e.to_string());
+                    if let Some(c) = self.conns.get_mut(&index) {
+                        c.session.close(&e.to_string());
+                    }
                     self.events
                         .push_back(CoreEvent::Log(format!("refused {}: {e}", peer.short())));
                     return;
                 }
-                c.verified = true;
-                let early = std::mem::take(&mut c.early);
+                if let Some(c) = self.conns.get_mut(&index) {
+                    c.verified = true;
+                }
+                // Responder sends Hello only after verifying the peer's certificate
+                self.say_hello(index, now);
                 let online = self.members.get(&peer).is_some_and(|m| m.online);
                 self.learn(now, cert, parse_endpoints(endpoints), online);
-                // the hello is what makes it ready (initiator) or usable
                 if self.peers.get(&peer).and_then(|p| p.session) == Some(index) {
                     let p = self.peers.get_mut(&peer).unwrap();
                     p.trying = None;
                     self.events.push_back(CoreEvent::Ready(peer));
                 }
-                for id in early {
-                    self.events.push_back(CoreEvent::StreamOpened(index, id));
-                }
                 if admins < self.trust.admins_seq() {
-                    let lists = self.trust.since(admins).iter().map(|a| a.to_bytes()).collect();
+                    let lists = self
+                        .trust
+                        .since(admins)
+                        .iter()
+                        .map(|a| a.to_bytes())
+                        .collect();
                     self.send_peer(index, &PeerMsg::Admins { lists }, now);
                 }
                 if crl < self.trust.crl_seq()
@@ -1134,6 +1476,17 @@ impl Core {
                 {
                     let msg = PeerMsg::Crl { crl: c.to_bytes() };
                     self.send_peer(index, &msg, now);
+                }
+            }
+            PeerMsg::NeedAdmins { since } => {
+                if since < self.trust.admins_seq() {
+                    let lists = self
+                        .trust
+                        .since(since)
+                        .iter()
+                        .map(|a| a.to_bytes())
+                        .collect();
+                    self.send_peer(index, &PeerMsg::Admins { lists }, now);
                 }
             }
             PeerMsg::Endpoints { endpoints } => {
@@ -1152,7 +1505,6 @@ impl Core {
                     self.new_crl(now, crl);
                 }
             }
-            // signed along the chain from the founder: from anyone
             PeerMsg::Admins { lists } => {
                 let deferred = c.deferred.take();
                 self.new_admins(now, &lists);
@@ -1170,7 +1522,8 @@ impl Core {
             Ok(true) => {}
             Ok(false) => return,
             Err(e) => {
-                self.events.push_back(CoreEvent::Log(format!("admin lists: {e}")));
+                self.events
+                    .push_back(CoreEvent::Log(format!("admin lists: {e}")));
                 return;
             }
         }
@@ -1180,21 +1533,22 @@ impl Core {
             self.trust.admins_seq(),
             self.trust.admins().len()
         )));
-        // certificates whose signer is no admin now: those members are
-        // gone (until they come again signed anew)
         self.recheck(now);
     }
 
     /// Drops the members, and the sessions, that the trust refuses now
     fn recheck(&mut self, now: Instant) {
-        let me = self.me.public;
+        let me = self.me.id;
         let unix_ms = self.unix_ms(now);
-        let refused: Vec<PublicKey> = self
+        let refused: Vec<KeyId> = self
             .members
             .values()
-            .filter(|m| m.cert.key != me && self.trust.check(&m.cert, unix_ms).is_err())
-            .map(|m| m.cert.key)
+            .filter(|m| m.cert.key_id() != me && self.trust.check(&m.cert, unix_ms).is_err())
+            .map(|m| m.cert.key_id())
             .collect();
+        if refused.is_empty() {
+            return;
+        }
         for k in &refused {
             self.members.remove(k);
         }
@@ -1214,18 +1568,18 @@ impl Core {
     }
 
     fn new_crl(&mut self, now: Instant, crl: Crl) {
-        let me_out = crl.revoked(&self.me.public);
+        let me_out = crl.revoked(&self.me.id);
         match self.trust.set_crl(crl) {
             Ok(true) => {}
             Ok(false) => return,
             Err(e) => {
-                self.events.push_back(CoreEvent::Log(format!("revocation list: {e}")));
+                self.events
+                    .push_back(CoreEvent::Log(format!("revocation list: {e}")));
                 return;
             }
         }
         self.dirty = true;
         if me_out {
-            // this identity is out: it stops
             self.revoked = true;
             self.relay.replaced = true;
             for c in self.conns.values_mut() {
@@ -1247,7 +1601,15 @@ impl Core {
                     self.set_reflexive(now, a);
                 }
                 let id = self.relay_id();
-                self.send_relay(&ToRelay::Directory { id, cert: None }, now);
+                self.send_relay(
+                    &ToRelay::Directory {
+                        id,
+                        cert: None,
+                        founder: None,
+                        cursor: 0,
+                    },
+                    now,
+                );
                 for c in self.conns.values_mut() {
                     if c.kind == Kind::Peer {
                         c.session.set_relay_ok(true, now);
@@ -1255,8 +1617,7 @@ impl Core {
                 }
                 self.events
                     .push_back(CoreEvent::Relay(true, "registered".into()));
-                // handshakes waiting: through the relay too, now
-                let trying: Vec<PublicKey> = self
+                let trying: Vec<KeyId> = self
                     .peers
                     .iter()
                     .filter(|(_, p)| p.trying.is_some())
@@ -1266,11 +1627,29 @@ impl Core {
                     self.initiate(k);
                 }
             }
-            FromRelay::Directory { members, .. } => {
+            FromRelay::Directory {
+                members,
+                more,
+                next_cursor,
+                ..
+            } => {
                 for m in members {
                     self.relay_member(now, m);
                 }
-                self.synced = true;
+                if more {
+                    let id = self.relay_id();
+                    self.send_relay(
+                        &ToRelay::Directory {
+                            id,
+                            cert: None,
+                            founder: None,
+                            cursor: next_cursor,
+                        },
+                        now,
+                    );
+                } else {
+                    self.synced = true;
+                }
             }
             FromRelay::Member { member } => self.relay_member(now, member),
             FromRelay::Crl { crl } => {
@@ -1280,11 +1659,13 @@ impl Core {
             }
             FromRelay::Admins { lists } => self.new_admins(now, &lists),
             FromRelay::Cert { cert } => {
+                let unix_ms = self.unix_ms(now);
                 if let Ok(c) = Cert::from_bytes(&cert)
                     && c.key == self.me.public
                     && c.role == self.cert.role
-                    && c.issued_ms > self.cert.issued_ms
-                    && self.trust.check(&c, self.unix_ms(now)).is_ok()
+                    && (c.issued_ms > self.cert.issued_ms
+                        || self.trust.check(&self.cert, unix_ms).is_err())
+                    && self.trust.check(&c, unix_ms).is_ok()
                 {
                     self.events.push_back(CoreEvent::Log(format!(
                         "our certificate signed again, by {}",
@@ -1325,11 +1706,11 @@ impl Core {
         };
         if cert.role != Role::Service
             || self.trust.check(&cert, self.unix_ms(now)).is_err()
-            || cert.key == self.me.public
+            || cert.key_id() == self.me.id
         {
             return;
         }
-        let key = cert.key;
+        let key = cert.key_id();
         self.learn(now, cert, parse_endpoints(&m.endpoints), m.online);
         self.add_candidates(key, now);
     }
@@ -1356,6 +1737,9 @@ impl Core {
         {
             p.session = None;
         }
+        if self.peers.get(&peer).is_some_and(Peer::is_idle) {
+            self.peers.remove(&peer);
+        }
         self.events
             .push_back(CoreEvent::SessionClosed(index, peer, reason));
     }
@@ -1367,11 +1751,12 @@ impl Core {
         if self.relay.resolved.contains(&addr) && self.relay.conn.is_none() {
             self.relay.tcp = Some(addr);
             for p in &self.relay.inits {
-                self.out.push_back(Transmit::Tcp(addr, p.packet.clone()));
+                for pkt in wire::relay_init_packets(p.suite, p.index, &p.hint, p.cookie, &p.msg1) {
+                    self.out.push_back(Transmit::Tcp(addr, pkt));
+                }
             }
             return;
         }
-        // a peer's: as a path, or for its pending handshake
         for c in self.conns.values_mut() {
             if c.kind == Kind::Peer
                 && c.session
@@ -1383,16 +1768,22 @@ impl Core {
                     .add_candidate(PathAddr::Tcp(addr), Origin::Tcp, now);
             }
         }
-        let inits: Vec<Vec<u8>> = self
+        let inits: Vec<Vec<Vec<u8>>> = self
             .peers
             .iter()
             .filter(|(k, p)| {
                 !p.inits.is_empty() && self.candidates(k).iter().any(|(a, _)| *a == addr)
             })
-            .filter_map(|(_, p)| p.inits.last().map(|i| i.packet.clone()))
+            .filter_map(|(_, p)| {
+                p.inits
+                    .last()
+                    .map(|i| wire::init_packets(i.suite, i.index, i.cookie, &i.msg1))
+            })
             .collect();
-        for pkt in inits {
-            self.out.push_back(Transmit::Tcp(addr, pkt));
+        for pkts in inits {
+            for pkt in pkts {
+                self.out.push_back(Transmit::Tcp(addr, pkt));
+            }
         }
     }
 
@@ -1422,6 +1813,7 @@ impl Core {
             .values()
             .filter_map(|c| c.session.timeout())
             .collect();
+        t.push(self.next_recheck);
         for p in self.peers.values() {
             if let Some((_, next, _)) = p.trying {
                 t.push(next);
@@ -1440,13 +1832,30 @@ impl Core {
     }
 
     pub fn tick(&mut self, now: Instant) {
+        self.cookies.maybe_rotate(now, &mut self.random);
+        self.reassembler.prune(now);
         self.seen_inits
             .retain(|_, t| now.saturating_duration_since(*t) < SEEN_INIT);
+        for p in self.peers.values_mut() {
+            while p
+                .answered
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_secs(1))
+            {
+                p.answered.pop_front();
+            }
+        }
+        self.peers.retain(|_, p| !p.is_idle());
+
+        if self.next_recheck <= now {
+            self.next_recheck = now + RECHECK_EVERY;
+            self.recheck(now);
+        }
+
         let idxs: Vec<u32> = self.conns.keys().copied().collect();
         for i in idxs {
             if let Some(c) = self.conns.get_mut(&i) {
                 c.session.tick(now);
-                // a session must show its certificate in time
                 if c.kind == Kind::Peer
                     && !c.verified
                     && now.saturating_duration_since(c.session.started) >= HELLO_WITHIN
@@ -1456,22 +1865,26 @@ impl Core {
             }
             self.after_session(now, i);
         }
-        // handshakes: again, or give up
-        let trying: Vec<(PublicKey, Instant, Instant, bool)> = self
+
+        // Handshakes: retry or give up
+        let trying: Vec<(KeyId, Instant, Instant, bool)> = self
             .peers
             .iter()
             .filter_map(|(k, p)| p.trying.map(|(s, n, t)| (*k, s, n, t)))
             .collect();
         for (k, started, next, tcp) in trying {
             if self.ready(&k).is_some() {
-                self.peers.get_mut(&k).unwrap().trying = None;
+                if let Some(p) = self.peers.get_mut(&k) {
+                    p.trying = None;
+                }
                 continue;
             }
-            let has_session = self.peers[&k].session.is_some();
+            let has_session = self.peers.get(&k).is_some_and(|p| p.session.is_some());
             if now.saturating_duration_since(started) >= HANDSHAKE_GIVE_UP {
-                let p = self.peers.get_mut(&k).unwrap();
-                p.trying = None;
-                p.inits.clear();
+                if let Some(p) = self.peers.get_mut(&k) {
+                    p.trying = None;
+                    p.inits.clear();
+                }
                 let why = if has_session {
                     "it didn't show a valid certificate".to_string()
                 } else if self.relay.registered {
@@ -1485,12 +1898,13 @@ impl Core {
             if next <= now && !has_session {
                 let elapsed = now.saturating_duration_since(started);
                 let tcp_now = !tcp && elapsed >= Duration::from_secs(2);
-                let p = self.peers.get_mut(&k).unwrap();
-                p.trying = Some((
-                    started,
-                    now + HANDSHAKE_RETRY * (1 << elapsed.as_secs().min(3)) as u32,
-                    tcp || tcp_now,
-                ));
+                if let Some(p) = self.peers.get_mut(&k) {
+                    p.trying = Some((
+                        started,
+                        now + HANDSHAKE_RETRY * (1 << elapsed.as_secs().min(3)) as u32,
+                        tcp || tcp_now,
+                    ));
+                }
                 self.initiate(k);
                 if tcp_now {
                     for (a, o) in self.candidates(&k) {
@@ -1501,7 +1915,8 @@ impl Core {
                 }
             }
         }
-        // the relay
+
+        // The relay
         if self.relay.conn.is_none() && !self.relay.replaced {
             if let Some(a) = self.relay.attempt
                 && now.saturating_duration_since(a) >= RELAY_TCP_AFTER
@@ -1533,7 +1948,6 @@ impl Core {
         if let Some(t) = self.out.pop_front() {
             return Some(t);
         }
-        // the peers' first: what goes through the relay joins its session
         let relay = self.relay.conn;
         let idxs: Vec<u32> = self
             .conns
@@ -1543,6 +1957,7 @@ impl Core {
             .collect();
         for i in idxs {
             let c = self.conns.get_mut(&i).unwrap();
+            let _ = c.ctrl_out.flush(&mut c.session, now);
             let peer = c.session.peer;
             let mut pkts = Vec::new();
             while let Some(p) = c.session.poll_transmit(now) {
@@ -1570,6 +1985,7 @@ impl Core {
         if let Some(r) = relay
             && let Some(c) = self.conns.get_mut(&r)
         {
+            let _ = c.ctrl_out.flush(&mut c.session, now);
             while let Some((path, pkt)) = c.session.poll_transmit(now) {
                 match path {
                     PathAddr::Udp(a) => self.out.push_back(Transmit::Udp(a, pkt)),
@@ -1618,7 +2034,7 @@ impl Core {
         self.after_session(now, index);
     }
 
-    pub fn peer_sessions(&self) -> Vec<(PublicKey, &Session)> {
+    pub fn peer_sessions(&self) -> Vec<(KeyId, &Session)> {
         self.peers
             .iter()
             .filter_map(|(k, p)| {
@@ -1639,7 +2055,6 @@ impl Core {
 fn parse_endpoints(eps: &[Endpoint]) -> Vec<(SocketAddr, Origin)> {
     eps.iter()
         .filter_map(|e| {
-            // addresses only: a name a peer gives isn't looked up
             let a: SocketAddr = e.addr.parse().ok()?;
             Some((
                 canonical(a),
@@ -1660,21 +2075,23 @@ mod tests {
     use super::*;
     use crate::cert::RelayAddr;
     use crate::keys::AdminKey;
+    use crate::noise::RelayResponder;
     use crate::random::os;
 
-    /// unix time at the start of these tests
     const NOW: u64 = 1_700_000_000_000;
 
-    fn member(admin: &AdminKey, role: Role, name: &str) -> (Identity, Membership) {
-        let id = Identity::generate(crate::random::os());
+    fn member(suite: Suite, admin: &AdminKey, role: Role, name: &str) -> (Identity, Membership) {
+        let id = Identity::generate(suite, os());
         let c = admin.collective();
-        let cert = Cert::sign(admin, c, role, id.public, name, 0, NOW).unwrap();
+        let cert = Cert::sign(admin, c, role, id.public.clone(), name, 0, NOW).unwrap();
         let relay = RelayAddr {
-            key: Identity::generate(crate::random::os()).public,
-            // nothing there: no relay in this test
+            key: Identity::generate(suite, os()).id,
             addr: "127.0.0.1:9".into(),
         };
-        (id, Membership::new(&cert, relay, &Trust::new(c)))
+        (
+            id,
+            Membership::new(&cert, relay, &Trust::new(admin.public.clone())),
+        )
     }
 
     fn config(port: u16) -> Config {
@@ -1689,52 +2106,56 @@ mod tests {
         std::iter::from_fn(|| c.poll_transmit(now)).collect()
     }
 
-    /// Two machines on a LAN, the relay away: one remembers the other's
-    /// local endpoint (from the directory, earlier), and they make a
-    /// direct session
     #[test]
-    fn lan_without_relay() {
-        let admin = AdminKey::generate(crate::random::os());
-        let (ia, ma) = member(&admin, Role::Service, "a");
-        let (ib, mb) = member(&admin, Role::Client, "b");
-        let now = Instant::now();
-        let mut a = Core::new(ia, &ma, config(7001), now, NOW, os()).unwrap();
-        let mut b = Core::new(ib, &mb, config(7002), now, NOW, os()).unwrap();
-        let addr_a: SocketAddr = "10.0.0.1:7001".parse().unwrap();
-        let addr_b: SocketAddr = "10.0.0.2:7002".parse().unwrap();
-        a.set_local_addrs(now, vec![addr_a.ip()]);
-        b.set_local_addrs(now, vec![addr_b.ip()]);
-        // b knows a's certificate and local endpoint from an earlier run
-        b.load_saved(now, Saved {
-            port: None,
-            members: vec![SavedMember {
-                cert: ma.cert.clone(),
-                endpoints: vec![Endpoint {
-                    addr: addr_a.to_string(),
-                    kind: "local".into(),
-                }],
-                remembered: Vec::new(),
-            }],
-            crl: None,
-            cert: None,
-            admins: Vec::new(),
-        });
-        let ka = a.key();
-        b.connect(now, "a").unwrap();
-        assert!(lan(&mut a, &mut b, addr_a, addr_b, now), "no session over the LAN");
-        let idx = b.ready(&ka).unwrap();
-        assert_eq!(b.session(idx).unwrap().path, PathAddr::Udp(addr_a));
+    fn lan_without_relay_all_suites() {
+        for suite in Suite::ALL {
+            let admin = AdminKey::generate(suite, os());
+            let (ia, ma) = member(suite, &admin, Role::Service, "a");
+            let (ib, mb) = member(suite, &admin, Role::Client, "b");
+            let now = Instant::now();
+            let mut a = Core::new(ia, &ma, config(7001), now, NOW, os()).unwrap();
+            let mut b = Core::new(ib, &mb, config(7002), now, NOW, os()).unwrap();
+            let addr_a: SocketAddr = "10.0.0.1:7001".parse().unwrap();
+            let addr_b: SocketAddr = "10.0.0.2:7002".parse().unwrap();
+            a.set_local_addrs(now, vec![addr_a.ip()]);
+            b.set_local_addrs(now, vec![addr_b.ip()]);
+            b.load_saved(
+                now,
+                Saved {
+                    members: vec![SavedMember {
+                        cert: ma.cert.clone(),
+                        endpoints: vec![Endpoint {
+                            addr: addr_a.to_string(),
+                            kind: "local".into(),
+                        }],
+                        remembered: Vec::new(),
+                    }],
+                    ..Saved::default()
+                },
+            );
+            let ka = a.key();
+            b.connect(now, "a").unwrap();
+            assert!(
+                lan(&mut a, &mut b, addr_a, addr_b, now),
+                "no session over the LAN for {suite}"
+            );
+            let idx = b.ready(&ka).unwrap();
+            assert_eq!(b.session(idx).unwrap().path, PathAddr::Udp(addr_a));
+        }
     }
 
-    /// `b` (a client) at `addr_b` and `a` (a service) at `addr_a` on a LAN
-    /// with nothing else: whether b's session with a gets ready (and what
-    /// follows has gone both ways)
-    fn lan(a: &mut Core, b: &mut Core, addr_a: SocketAddr, addr_b: SocketAddr, now: Instant) -> bool {
+    fn lan(
+        a: &mut Core,
+        b: &mut Core,
+        addr_a: SocketAddr,
+        addr_b: SocketAddr,
+        now: Instant,
+    ) -> bool {
         let ka = a.key();
         let mut t = now;
         let mut ready = false;
         let mut after = 0;
-        for _ in 0..200 {
+        for _ in 0..300 {
             let from_b = drain(b, t);
             let from_a = drain(a, t);
             for tr in from_b {
@@ -1770,31 +2191,34 @@ mod tests {
     }
 
     fn knows(c: &mut Core, cert: &str, at: SocketAddr) {
-        c.load_saved(Instant::now(), Saved {
-            members: vec![SavedMember {
-                cert: cert.into(),
-                endpoints: vec![Endpoint {
-                    addr: at.to_string(),
-                    kind: "local".into(),
+        c.load_saved(
+            Instant::now(),
+            Saved {
+                members: vec![SavedMember {
+                    cert: cert.into(),
+                    endpoints: vec![Endpoint {
+                        addr: at.to_string(),
+                        kind: "local".into(),
+                    }],
+                    remembered: Vec::new(),
                 }],
-                remembered: Vec::new(),
-            }],
-            ..Saved::default()
-        });
+                ..Saved::default()
+            },
+        );
     }
 
-    /// The relay given by name: the core asks the runtime to look it up at
-    /// every attempt, and sends to what it is; none is tried again later
     #[test]
     fn relay_by_name() {
-        let admin = AdminKey::generate(crate::random::os());
-        let (id, mut m) = member(&admin, Role::Client, "a");
+        let admin = AdminKey::generate(Suite::Classic25519, os());
+        let (id, mut m) = member(Suite::Classic25519, &admin, Role::Client, "a");
         m.relay.addr = "relay.example:7700".into();
         let now = Instant::now();
         let mut c = Core::new(id, &m, config(7001), now, NOW, os()).unwrap();
         c.tick(now);
-        assert_eq!(drain(&mut c, now), vec![Transmit::Resolve("relay.example:7700".into())]);
-        // not found: said, and asked again at the next attempt
+        assert_eq!(
+            drain(&mut c, now),
+            vec![Transmit::Resolve("relay.example:7700".into())]
+        );
         c.relay_resolved(now, "relay.example:7700", Vec::new());
         assert!(std::iter::from_fn(|| c.poll_event())
             .any(|e| matches!(e, CoreEvent::Relay(false, ref m) if m.contains("can't resolve"))));
@@ -1802,49 +2226,64 @@ mod tests {
         let later = c.timeout().unwrap();
         assert!(later > now);
         c.tick(later);
-        assert_eq!(drain(&mut c, later), vec![Transmit::Resolve("relay.example:7700".into())]);
-        // found (as a v4-mapped v6, as some resolvers give): the handshake goes there
+        assert_eq!(
+            drain(&mut c, later),
+            vec![Transmit::Resolve("relay.example:7700".into())]
+        );
         let at: SocketAddr = "203.0.113.1:7700".parse().unwrap();
         let mapped: SocketAddr = "[::ffff:203.0.113.1]:7700".parse().unwrap();
         c.relay_resolved(later, "relay.example:7700", vec![mapped]);
         let out = drain(&mut c, later);
         assert!(!out.is_empty());
-        assert!(out.iter().all(|t| matches!(t, Transmit::Udp(a, _) if *a == at)), "{out:?}");
-        // an answer for another name is not the relay's
-        c.relay_resolved(later, "elsewhere:7700", vec!["198.51.100.1:7700".parse().unwrap()]);
+        assert!(out.iter().all(|t| matches!(t, Transmit::Udp(a, _) if *a == at)));
+        c.relay_resolved(
+            later,
+            "elsewhere:7700",
+            vec!["198.51.100.1:7700".parse().unwrap()],
+        );
         assert!(drain(&mut c, later).is_empty());
     }
 
-    /// Endpoints are addresses: a name a peer gives is not looked up
     #[test]
     fn endpoints_are_addresses() {
         let eps = parse_endpoints(&[
-            Endpoint { addr: "peer.example:7001".into(), kind: "advertised".into() },
-            Endpoint { addr: "10.0.0.1:7001".into(), kind: "local".into() },
+            Endpoint {
+                addr: "peer.example:7001".into(),
+                kind: "advertised".into(),
+            },
+            Endpoint {
+                addr: "10.0.0.1:7001".into(),
+                kind: "local".into(),
+            },
         ]);
         assert_eq!(eps, vec![("10.0.0.1:7001".parse().unwrap(), Origin::Local)]);
     }
 
-    /// The client knows an admin the service doesn't yet: the service holds
-    /// the client's hello until the client's admin lists come, then takes
-    /// it, and knows the lists from then on
     #[test]
     fn newer_admins_in_hello() {
-        let founder = AdminKey::generate(crate::random::os());
+        let founder = AdminKey::generate(Suite::Classic25519, os());
         let c0 = founder.collective();
-        let second = AdminKey::generate(crate::random::os());
-        let mut newer = Trust::new(c0);
-        let l1 = newer.next(&founder, [founder.public, second.public].into(), NOW).unwrap();
+        let second = AdminKey::generate(Suite::Pq768, os());
+        let mut newer = Trust::new(founder.public.clone());
+        let l1 = newer
+            .next(
+                &founder,
+                [
+                    (founder.id, founder.public.clone()),
+                    (second.id, second.public.clone()),
+                ]
+                .into(),
+                NOW,
+            )
+            .unwrap();
         newer.extend(l1).unwrap();
         let relay = RelayAddr {
-            key: Identity::generate(crate::random::os()).public,
+            key: Identity::generate(Suite::Classic448, os()).id,
             addr: "127.0.0.1:9".into(),
         };
-        // a: a service the founder let in, knowing only the founder
-        let (ia, ma) = member(&founder, Role::Service, "a");
-        // b: a client the second admin let in
-        let ib = Identity::generate(crate::random::os());
-        let cert_b = Cert::sign(&second, c0, Role::Client, ib.public, "b", 0, NOW).unwrap();
+        let (ia, ma) = member(Suite::Classic448, &founder, Role::Service, "a");
+        let ib = Identity::generate(Suite::Classic448, os());
+        let cert_b = Cert::sign(&second, c0, Role::Client, ib.public.clone(), "b", 0, NOW).unwrap();
         let mb = Membership::new(&cert_b, relay, &newer);
         let now = Instant::now();
         let mut a = Core::new(ia, &ma, config(7001), now, NOW, os()).unwrap();
@@ -1858,102 +2297,175 @@ mod tests {
         b.connect(now, "a").unwrap();
         assert!(lan(&mut a, &mut b, addr_a, addr_b, now), "the hello wasn't taken");
         assert_eq!(a.trust().admins_seq(), 1);
-        // and took b's hello: b is one a knows
         assert!(a.members.get(&b.key()).is_some_and(|m| m.cert.role == Role::Client));
-        assert!(a.take_dirty().unwrap().admins.len() == 1);
+        assert_eq!(a.take_dirty().unwrap().admins.len(), 1);
     }
 
-    /// Clients open sessions to services, nothing else
     #[test]
     fn roles() {
-        let admin = AdminKey::generate(crate::random::os());
-        let (is, ms) = member(&admin, Role::Service, "s");
-        let (ic, mc) = member(&admin, Role::Client, "c");
-        let (ic2, mc2) = member(&admin, Role::Client, "c2");
+        let admin = AdminKey::generate(Suite::Classic25519, os());
+        let (is, ms) = member(Suite::Classic25519, &admin, Role::Service, "s");
+        let (ic, mc) = member(Suite::Classic25519, &admin, Role::Client, "c");
+        let (ic2, mc2) = member(Suite::Classic25519, &admin, Role::Client, "c2");
         let now = Instant::now();
         let at: SocketAddr = "10.0.0.1:7001".parse().unwrap();
-        // a service opens nothing
         let mut s = Core::new(is, &ms, config(7001), now, NOW, os()).unwrap();
         knows(&mut s, &ms.cert, at);
         assert!(matches!(s.connect(now, "s"), Err(Error::Refused(_))));
-        // a client is no one to reach, by name or key
         let mut c = Core::new(ic, &mc, config(7002), now, NOW, os()).unwrap();
         knows(&mut c, &mc2.cert, at);
         assert!(c.lookup("c2").is_err());
-        assert!(c.lookup(&ic2.public.to_string()).is_err());
-        // a client answers no init
+        assert!(c.lookup(&ic2.id.to_string()).is_err());
         let mut c2 = Core::new(ic2, &mc2, config(7003), now, NOW, os()).unwrap();
-        let (msg1, _) = Initiating::start(
-            &Identity::generate(crate::random::os()),
-            &c2.key(),
-            &noise::prologue(Kind::Peer, &admin.collective()),
+        let (msg1, _) = PeerInitiator::start(
+            &Identity::generate(Suite::Classic25519, os()),
+            &c2.me.public,
+            &noise::prologue(Kind::Peer, Suite::Classic25519, &admin.collective()),
             os(),
         )
         .unwrap();
-        c2.handle_udp(now, at, &wire::init(1, &msg1));
-        assert!(drain(&mut c2, now).iter().all(|t| !matches!(t, Transmit::Udp(a, _) if *a == at)));
+        for pkt in wire::init_packets(Suite::Classic25519, 1, [0; 16], &msg1) {
+            c2.handle_udp(now, at, &pkt);
+        }
+        assert!(drain(&mut c2, now)
+            .iter()
+            .all(|t| !matches!(t, Transmit::Udp(a, _) if *a == at)));
     }
 
     #[test]
     fn revoked_peer_refused() {
-        let admin = AdminKey::generate(crate::random::os());
-        let (ia, ma) = member(&admin, Role::Client, "a");
+        let admin = AdminKey::generate(Suite::Classic25519, os());
+        let (ia, ma) = member(Suite::Classic25519, &admin, Role::Client, "a");
         let now = Instant::now();
         let mut a = Core::new(ia, &ma, config(7001), now, NOW, os()).unwrap();
-        let (ib, mb) = member(&admin, Role::Service, "b");
-        let kb = ib.public;
-        a.load_saved(now, Saved {
-            port: None,
-            members: vec![SavedMember {
-                cert: mb.cert.clone(),
-                endpoints: Vec::new(),
-                remembered: Vec::new(),
-            }],
-            crl: None,
-            cert: None,
-            admins: Vec::new(),
-        });
+        let (ib, mb) = member(Suite::Classic25519, &admin, Role::Service, "b");
+        let kb = ib.id;
+        a.load_saved(
+            now,
+            Saved {
+                members: vec![SavedMember {
+                    cert: mb.cert.clone(),
+                    endpoints: Vec::new(),
+                    remembered: Vec::new(),
+                }],
+                ..Saved::default()
+            },
+        );
         assert!(a.lookup("b").is_ok());
         let c = admin.collective();
         a.new_crl(now, Crl::sign(&admin, c, 1, [kb].into(), NOW));
         assert!(a.lookup("b").is_err());
-        // and this identity itself
         a.new_crl(now, Crl::sign(&admin, c, 2, [kb, a.key()].into(), NOW));
         assert!(matches!(a.connect(now, "x"), Err(Error::Refused(_))));
     }
 
-    /// The relay, faked with the same sessions: register, directory,
-    /// pushes, forwarding, probes
     struct FakeRelay {
         me: Identity,
         prologue: Vec<u8>,
-        conns: HashMap<u32, (Session, Decoder, Option<PublicKey>, SocketAddr)>,
-        online: HashMap<PublicKey, (u32, Vec<u8>, Vec<Endpoint>)>,
+        pending: HashMap<u32, (RelayResponder, u32, SocketAddr)>,
+        conns: HashMap<u32, (Session, ControlQueue, Decoder, Option<KeyId>, SocketAddr)>,
+        online: HashMap<KeyId, (u32, Vec<u8>, Vec<Endpoint>)>,
+        reassembler: Reassembler,
+        cookies: CookieSecret,
         out: Vec<(SocketAddr, Vec<u8>)>,
         random: Random,
     }
 
     impl FakeRelay {
         fn handle(&mut self, now: Instant, from: SocketAddr, data: &[u8]) {
+            let suite = self.me.suite();
             match wire::parse_packet(data) {
-                Some(Packet::RelayInit { sender, msg1, .. }) => {
-                    let (peer, msg2, keys) =
-                        noise::respond(&self.me, &self.prologue, msg1, self.random.bytes()).unwrap();
-                    let idx = self.random.u32();
-                    let s = Session::new(
-                        peer,
+                Some(Packet::RelayInit {
+                    suite: s,
+                    sender,
+                    cookie,
+                    frag_idx,
+                    frag_cnt,
+                    payload,
+                    ..
+                }) if s == suite => {
+                    if frag_cnt > 1 && !self.cookies.verify(PathAddr::Udp(from), sender, &cookie) {
+                        if frag_idx == 0 {
+                            let c = self.cookies.make(PathAddr::Udp(from), sender).unwrap();
+                            self.out.push((from, wire::cookie_packet(sender, c)));
+                        }
+                        return;
+                    }
+                    let Some(msg1) = self.reassembler.push(
+                        now,
+                        FragKey {
+                            from: PathAddr::Udp(from),
+                            kind: wire::RELAY_INIT,
+                            suite,
+                            sender,
+                            receiver: 0,
+                            step: 1,
+                        },
+                        frag_idx,
+                        frag_cnt,
+                        payload,
+                    ) else {
+                        return;
+                    };
+                    let (msg2, resp) =
+                        RelayResponder::accept(&self.me, &self.prologue, &msg1, self.random.bytes())
+                            .unwrap();
+                    let idx = self.random.u32().max(1);
+                    self.pending.insert(idx, (resp, sender, from));
+                    for pkt in wire::resp_packets(suite, idx, sender, 2, &msg2) {
+                        self.out.push((from, pkt));
+                    }
+                }
+                Some(Packet::Resp {
+                    suite: s,
+                    sender,
+                    receiver,
+                    step: 3,
+                    frag_idx,
+                    frag_cnt,
+                    payload,
+                }) if s == suite => {
+                    let Some(msg3) = self.reassembler.push(
+                        now,
+                        FragKey {
+                            from: PathAddr::Udp(from),
+                            kind: wire::RESP,
+                            suite,
+                            sender,
+                            receiver,
+                            step: 3,
+                        },
+                        frag_idx,
+                        frag_cnt,
+                        payload,
+                    ) else {
+                        return;
+                    };
+                    let Some((mut resp, remote_idx, _)) = self.pending.remove(&receiver) else {
+                        return;
+                    };
+                    let done = resp.handle_msg3(&msg3).unwrap();
+                    if let Some(msg4) = done.msg4 {
+                        for pkt in wire::resp_packets(suite, receiver, remote_idx, 4, &msg4) {
+                            self.out.push((from, pkt));
+                        }
+                    }
+                    let sess = Session::new(
+                        done.peer.id(),
                         false,
-                        idx,
-                        sender,
-                        keys,
+                        receiver,
+                        remote_idx,
+                        done.keys,
                         PathAddr::Udp(from),
                         MAX_RELAY_PACKET,
                         false,
                         now,
                         self.random.fork(),
                     );
-                    self.conns.insert(idx, (s, Decoder::default(), None, from));
-                    self.out.push((from, wire::resp(idx, sender, &msg2)));
+                    self.conns.insert(
+                        receiver,
+                        (sess, ControlQueue::default(), Decoder::default(), None, from),
+                    );
                 }
                 Some(Packet::Data {
                     receiver,
@@ -1975,15 +2487,12 @@ mod tests {
         }
 
         fn send(&mut self, idx: u32, m: &FromRelay, now: Instant) {
-            let _ = self
-                .conns
-                .get_mut(&idx)
-                .unwrap()
-                .0
-                .write(CONTROL, &control::encode(m), now);
+            let (s, q, ..) = self.conns.get_mut(&idx).unwrap();
+            assert!(q.enqueue(m));
+            let _ = q.flush(s, now);
         }
 
-        fn member(&self, k: &PublicKey) -> Member {
+        fn member(&self, k: &KeyId) -> Member {
             let (_, cert, eps) = &self.online[k];
             Member {
                 cert: cert.clone(),
@@ -1992,7 +2501,7 @@ mod tests {
             }
         }
 
-        fn push(&mut self, k: PublicKey, now: Instant) {
+        fn push(&mut self, k: KeyId, now: Instant) {
             let m = self.member(&k);
             let to: Vec<u32> = self
                 .online
@@ -2006,7 +2515,8 @@ mod tests {
         }
 
         fn process(&mut self, now: Instant, idx: u32) {
-            let (s, d, member, from) = self.conns.get_mut(&idx).unwrap();
+            let (s, q, d, member, from) = self.conns.get_mut(&idx).unwrap();
+            let _ = q.flush(s, now);
             let (peer, from, member) = (s.peer, *from, *member);
             let mut buf = vec![0; 65536];
             while let Read::Data(n) = s.read(CONTROL, &mut buf, now) {
@@ -2024,7 +2534,7 @@ mod tests {
             }
             for x in dgrams {
                 if let (Some(me), FORWARD_TO) = (member, x[0]) {
-                    let to = PublicKey(x[1..33].try_into().unwrap());
+                    let to = KeyId(x[1..33].try_into().unwrap());
                     if let Some((i, ..)) = self.online.get(&to) {
                         let mut f = vec![FORWARDED_FROM];
                         f.extend_from_slice(&me.0);
@@ -2042,7 +2552,7 @@ mod tests {
                         ..
                     } => {
                         self.online.insert(peer, (idx, cert, endpoints));
-                        self.conns.get_mut(&idx).unwrap().2 = Some(peer);
+                        self.conns.get_mut(&idx).unwrap().3 = Some(peer);
                         self.send(
                             idx,
                             &FromRelay::Registered {
@@ -2056,7 +2566,16 @@ mod tests {
                     }
                     ToRelay::Directory { id, .. } => {
                         let members = self.online.keys().map(|k| self.member(k)).collect();
-                        self.send(idx, &FromRelay::Directory { id, members }, now);
+                        self.send(
+                            idx,
+                            &FromRelay::Directory {
+                                id,
+                                members,
+                                more: false,
+                                next_cursor: 0,
+                            },
+                            now,
+                        );
                     }
                     ToRelay::Endpoints { endpoints } => {
                         if let Some(o) = self.online.get_mut(&peer) {
@@ -2070,7 +2589,8 @@ mod tests {
         }
 
         fn transmit(&mut self, now: Instant) {
-            for (s, ..) in self.conns.values_mut() {
+            for (s, q, ..) in self.conns.values_mut() {
+                let _ = q.flush(s, now);
                 s.tick(now);
                 while let Some((PathAddr::Udp(a), p)) = s.poll_transmit(now) {
                     self.out.push((a, p));
@@ -2079,31 +2599,26 @@ mod tests {
         }
     }
 
-    /// A NAT that keeps its mapping (one public port for the machine) but
-    /// lets in only who the machine sent to (port-restricted cone)
     struct Nat {
         private: SocketAddr,
         public: SocketAddr,
         sent_to: std::collections::HashSet<SocketAddr>,
     }
 
-    /// Both behind NATs: the session starts through the relay, the
-    /// endpoints the relay saw go both ways, both ping at once, the NATs
-    /// open, and it moves to the direct path
-    #[test]
-    fn hole_punching() {
-        let admin = AdminKey::generate(crate::random::os());
-        let relay_id = Identity::generate(crate::random::os());
+    fn hole_punch_for_suite(suite: Suite) {
+        let admin = AdminKey::generate(suite, os());
+        let relay_id = Identity::generate(suite, os());
         let relay_addr: SocketAddr = "203.0.113.1:7700".parse().unwrap();
+        let trust = Trust::new(admin.public.clone());
         let mk = |role: Role, name: &str| {
-            let id = Identity::generate(crate::random::os());
+            let id = Identity::generate(suite, os());
             let c = admin.collective();
-            let cert = Cert::sign(&admin, c, role, id.public, name, 0, NOW).unwrap();
+            let cert = Cert::sign(&admin, c, role, id.public.clone(), name, 0, NOW).unwrap();
             let relay = RelayAddr {
-                key: relay_id.public,
+                key: relay_id.id,
                 addr: relay_addr.to_string(),
             };
-            (id, Membership::new(&cert, relay, &Trust::new(c)))
+            (id, Membership::new(&cert, relay, &trust))
         };
         let (ia, ma) = mk(Role::Service, "a");
         let (ib, mb) = mk(Role::Client, "b");
@@ -2124,22 +2639,24 @@ mod tests {
         };
         a.set_local_addrs(now, vec![nat_a.private.ip()]);
         b.set_local_addrs(now, vec![nat_b.private.ip()]);
+        let mut rng = Random::new(os());
+        let cookies = CookieSecret::new(now, &mut rng);
         let mut relay = FakeRelay {
-            prologue: noise::prologue(Kind::Relay, &admin.collective()),
+            prologue: noise::prologue(Kind::Relay, suite, &admin.collective()),
             me: relay_id,
+            pending: HashMap::new(),
             conns: HashMap::new(),
             online: HashMap::new(),
+            reassembler: Reassembler::new(),
+            cookies,
             out: Vec::new(),
-            random: Random::new(os()),
+            random: rng,
         };
-        // what the NATs refused, and what went to a private address of
-        // the other network (nowhere)
         let (mut filtered, mut unroutable) = (0, 0);
         let mut t = now;
         let mut connected = false;
         let mut stream = None;
         for step in 0..4000 {
-            // (source, destination, packet) on the internet
             let mut wire: Vec<(SocketAddr, SocketAddr, Vec<u8>)> = Vec::new();
             for (core, nat) in [(&mut a, &mut nat_a), (&mut b, &mut nat_b)] {
                 while let Some(tr) = core.poll_transmit(t) {
@@ -2178,7 +2695,6 @@ mod tests {
                 connected = true;
             }
             if let Some(idx) = b.ready(&a.key()) {
-                // something to say, so the session is in use
                 if stream.is_none() {
                     let s = b.session_mut(idx).unwrap();
                     stream = s.open_stream(t);
@@ -2186,10 +2702,9 @@ mod tests {
                 let sb = b.session(idx).unwrap().path;
                 let sa = a.ready(&b.key()).and_then(|i| a.session(i)).map(|s| s.path);
                 if sb == PathAddr::Udp(nat_a.public) && sa == Some(PathAddr::Udp(nat_b.public)) {
-                    // the first pings hit closed NATs: it was a punch
                     assert!(filtered > 0, "the NATs refused nothing");
                     eprintln!(
-                        "direct both ways after {} ms; NATs refused {filtered}, {unroutable} to private addresses",
+                        "[{suite}] direct both ways after {} ms; NATs refused {filtered}, {unroutable} to private addresses",
                         step * 10
                     );
                     return;
@@ -2200,7 +2715,7 @@ mod tests {
             b.tick(t);
         }
         panic!(
-            "no direct path: b {:?}, a {:?}",
+            "[{suite}] no direct path: b {:?}, a {:?}",
             b.peer_sessions()
                 .iter()
                 .map(|(_, s)| s.path)
@@ -2210,5 +2725,12 @@ mod tests {
                 .map(|(_, s)| s.path)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn hole_punching() {
+        for suite in Suite::ALL {
+            hole_punch_for_suite(suite);
+        }
     }
 }

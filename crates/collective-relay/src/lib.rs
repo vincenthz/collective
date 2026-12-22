@@ -2,9 +2,12 @@
 //! services, the keeper of its admin chain and revocation list, the place
 //! where invites are redeemed, and the last-resort forwarder of packets
 //! between its clients and services; for anyone, the oracle that tells a
-//! member its public address. It only ever sees the members' ciphertext,
-//! and keeps the collectives apart: a session is with one, and sees and
-//! reaches only its members. See PROTOCOL.md, "The relay".
+//! member its public address.
+//!
+//! Supports all cryptographic suites (`Classic25519`, `Classic448`, `Pq768`,
+//! `Pq1024`) simultaneously via `XX` / `pqXX` handshakes, handshake
+//! fragmentation, stateless cookies, atomic control queues, and paginated
+//! directory/state responses.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
@@ -17,27 +20,39 @@ use std::time::{Duration, Instant};
 
 use collective::b64;
 use collective::cert::{Admins, Cert, Crl, Invite, Role, Trust};
-use collective::random::Random;
-use collective_node::os::{now_ms, random};
 use collective::codec::canonical;
 use collective::control::{
-    self, AdminOp, Decoder, Endpoint, FromRelay, InviteInfo, Member, Pending, ToRelay,
+    self, AdminOp, ControlQueue, Decoder, Endpoint, FromRelay, InviteInfo, Member, PAGE_BUDGET,
+    Pending, ToRelay,
 };
-use collective::keys::{CollectiveId, Identity, PublicKey, valid_name};
-use collective::noise::{self, Kind};
+use collective::keys::{AdminPublicKey, CollectiveId, Identity, KeyId, PublicKey, Suite, valid_name};
+use collective::noise::{self, Kind, RelayResponder};
+use collective::random::Random;
 use collective::session::{CONTROL, Event, Session};
 use collective::stream::Read as StreamRead;
-use collective::wire::{self, MAX_RELAY_PACKET, Packet, PathAddr};
+use collective::wire::{
+    self, CookieSecret, FragKey, MAX_RELAY_PACKET, Packet, PathAddr, Reassembler,
+};
 use collective::{Error, Result};
+use collective_node::os::{now_ms, random};
 use mio::net::{TcpListener, TcpStream, UdpSocket};
 use mio::{Events, Interest, Poll, Token, Waker};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_PORT: u16 = 7700;
 const MAX_SESSIONS: usize = 10_000;
+const MAX_PENDING_HS: usize = 2_048;
+const MAX_TCP_CONNS: usize = 4_096;
+const MAX_SEEN_INITS: usize = 8_192;
+const COOKIE_THRESHOLD: usize = 32;
 const UNCONFIRMED: Duration = Duration::from_secs(10);
+const UNAUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const TCP_IDLE: Duration = Duration::from_secs(120);
+const RECHECK_EVERY: Duration = Duration::from_secs(30);
 const TCP_WBUF: usize = 4 << 20;
+const MAX_TCP_RBUF: usize = 128 * 1024;
 const MAX_ENDPOINTS: usize = 32;
+const MAX_ENDPOINT_STR: usize = 128;
 const FORWARD_TO: u8 = 1;
 const FORWARDED_FROM: u8 = 2;
 
@@ -53,8 +68,53 @@ pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 /// What the init of a session to the relay names its collective by
 type Hint = [u8; 8];
 
+/// The relay's transport keys: one [`Identity`] per supported [`Suite`],
+/// derived deterministically from a single 32-byte master seed (or a single
+/// identity for one suite).
+#[derive(Clone)]
+pub struct RelayKeys {
+    keys: HashMap<Suite, Identity>,
+}
+
+impl RelayKeys {
+    /// Generates identities for all 4 suites from a single 32-byte seed
+    pub fn generate(seed: [u8; 32]) -> RelayKeys {
+        let mut rng = Random::new(seed);
+        let mut keys = HashMap::new();
+        for suite in Suite::ALL {
+            let sub: [u8; 32] = rng.bytes();
+            keys.insert(suite, Identity::generate(suite, sub));
+        }
+        RelayKeys { keys }
+    }
+
+    pub fn from_identity(id: Identity) -> RelayKeys {
+        let mut keys = HashMap::new();
+        keys.insert(id.suite(), id);
+        RelayKeys { keys }
+    }
+
+    pub fn for_suite(&self, suite: Suite) -> Option<&Identity> {
+        self.keys.get(&suite)
+    }
+
+    pub fn id(&self, suite: Suite) -> Option<KeyId> {
+        self.keys.get(&suite).map(Identity::id)
+    }
+
+    pub fn suites(&self) -> impl Iterator<Item = (Suite, &Identity)> {
+        self.keys.iter().map(|(&s, id)| (s, id))
+    }
+}
+
+impl From<Identity> for RelayKeys {
+    fn from(id: Identity) -> Self {
+        RelayKeys::from_identity(id)
+    }
+}
+
 pub struct Config {
-    pub key: Identity,
+    pub keys: RelayKeys,
     /// the collectives served (more can be added while it runs)
     pub collectives: Vec<CollectiveId>,
     pub listen: Vec<SocketAddr>,
@@ -71,6 +131,9 @@ pub fn state_file(dir: &Path, collective: &CollectiveId) -> PathBuf {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
+    /// the founder's signing public key
+    #[serde(default)]
+    founder: Option<AdminPublicKey>,
     /// the admin lists after the founder's
     #[serde(default)]
     admins: Vec<String>,
@@ -115,7 +178,8 @@ struct SavedInvite {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedPending {
-    key: PublicKey,
+    /// tagged PublicKey bytes
+    key: B64,
     role: Role,
     name: String,
     at_ms: u64,
@@ -125,15 +189,29 @@ struct SavedPending {
     approved: Option<B64>,
 }
 
+struct PendingHandshake {
+    resp: RelayResponder,
+    suite: Suite,
+    group: CollectiveId,
+    remote_index: u32,
+    from: PathAddr,
+    started: Instant,
+}
+
 struct Conn {
     session: Session,
+    ctrl_out: ControlQueue,
     decoder: Decoder,
     /// the collective of the session
-    group: Hint,
+    group: CollectiveId,
+    /// peer's full transport public key from Noise XX/pqXX
+    peer_key: PublicKey,
     /// registered as this member
-    member: Option<PublicKey>,
+    member: Option<KeyId>,
     /// the id of its join request
     join: Option<u64>,
+    /// whether this session has authenticated (registered, joined, or valid admin op)
+    authed: bool,
 }
 
 struct TcpConn {
@@ -141,6 +219,7 @@ struct TcpConn {
     addr: SocketAddr,
     rbuf: Vec<u8>,
     wbuf: VecDeque<u8>,
+    last: Instant,
 }
 
 struct Online {
@@ -160,7 +239,7 @@ pub struct Relay {
     commands: Arc<Mutex<Vec<Command>>>,
     thread: Option<JoinHandle<()>>,
     addrs: Vec<SocketAddr>,
-    key: PublicKey,
+    keys: RelayKeys,
 }
 
 impl Relay {
@@ -182,11 +261,11 @@ impl Relay {
         if udp.is_empty() || udp.len() > 2 {
             return Err(Error::Config("one or two listen addresses".into()));
         }
+        let keys = config.keys.clone();
         let commands = Arc::new(Mutex::new(Vec::new()));
         let mut server = Server::new(config, poll, udp, tcp, commands.clone())?;
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
-        let key = server.me.public;
         let thread = std::thread::Builder::new()
             .name("collective-relay".into())
             .spawn(move || server.run(&s))
@@ -197,7 +276,7 @@ impl Relay {
             commands,
             thread: Some(thread),
             addrs,
-            key,
+            keys,
         })
     }
 
@@ -206,12 +285,12 @@ impl Relay {
         &self.addrs
     }
 
-    pub fn key(&self) -> PublicKey {
-        self.key
+    /// The relay's 32-byte key ID for `suite`
+    pub fn key(&self, suite: Suite) -> Option<KeyId> {
+        self.keys.id(suite)
     }
 
-    /// Serves `collective` too (its state comes back if it was served
-    /// before)
+    /// Serves `collective` too (its state comes back if it was served before)
     pub fn serve(&self, collective: CollectiveId) {
         self.command(Command::Serve(collective));
     }
@@ -275,8 +354,6 @@ fn bind_tcp(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
     if addr.is_ipv6() {
         s.set_only_v6(true)?;
     }
-    // a restart while connections are in TIME_WAIT; on Windows it would let
-    // another socket take the port, and isn't needed
     #[cfg(unix)]
     s.set_reuse_address(true)?;
     s.set_nonblocking(true)?;
@@ -293,8 +370,6 @@ pub fn default_listen(port: u16) -> Vec<SocketAddr> {
     ]
 }
 
-/// What a collective's handling needs of the server: the sessions (to
-/// answer on them) and the log
 struct Ctx<'a> {
     conns: &'a mut HashMap<u32, Conn>,
     log: &'a Option<Log>,
@@ -303,9 +378,13 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     fn send(&mut self, index: u32, m: &FromRelay) {
         if let Some(c) = self.conns.get_mut(&index) {
-            let _ = c
-                .session
-                .write(CONTROL, &control::encode(m), Instant::now());
+            if !c.ctrl_out.enqueue(m) {
+                c.session.close("control stream backlog");
+                return;
+            }
+            if !c.ctrl_out.flush(&mut c.session, Instant::now()) {
+                c.session.close("control stream closed");
+            }
         }
     }
 
@@ -326,32 +405,34 @@ impl Ctx<'_> {
     }
 }
 
+fn sanitize_endpoints(mut endpoints: Vec<Endpoint>) -> Vec<Endpoint> {
+    endpoints.retain(|e| e.addr.len() <= MAX_ENDPOINT_STR && e.kind.len() <= 32);
+    endpoints.truncate(MAX_ENDPOINTS);
+    endpoints
+}
+
 /// A collective served
 struct Group {
     id: CollectiveId,
-    hint: Hint,
-    prologue: Vec<u8>,
     /// its file
     path: Option<PathBuf>,
     /// every client and service, registered once or let in
-    members: HashMap<PublicKey, Cert>,
-    online: HashMap<PublicKey, Online>,
+    members: HashMap<KeyId, Cert>,
+    online: HashMap<KeyId, Online>,
     trust: Trust,
     invites: Vec<InviteInfo>,
-    pending: HashMap<PublicKey, SavedPending>,
+    pending: HashMap<KeyId, SavedPending>,
     dirty: bool,
 }
 
 impl Group {
-    fn load(relay: &PublicKey, id: CollectiveId, dir: Option<&Path>) -> Result<Group> {
+    fn load(id: CollectiveId, dir: Option<&Path>) -> Result<Group> {
         let mut g = Group {
             id,
-            hint: noise::relay_hint(relay, &id),
-            prologue: noise::prologue(Kind::Relay, &id),
             path: dir.map(|d| state_file(d, &id)),
             members: HashMap::new(),
             online: HashMap::new(),
-            trust: Trust::new(id),
+            trust: Trust::empty(id),
             invites: Vec::new(),
             pending: HashMap::new(),
             dirty: false,
@@ -364,6 +445,9 @@ impl Group {
         };
         let saved: Saved = serde_json::from_slice(&data)
             .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+        if let Some(f) = saved.founder {
+            let _ = g.trust.set_founder(f);
+        }
         g.trust.load_chain(&saved.admins);
         if let Some(crl) = saved.crl.and_then(|c| Crl::from_bytes(&c.0, &g.id).ok()) {
             let _ = g.trust.set_crl(crl);
@@ -372,7 +456,7 @@ impl Group {
             if let Ok(cert) = Cert::from_bytes(&c.0)
                 && g.trust.check(&cert, now_ms()).is_ok()
             {
-                g.members.insert(cert.key, cert);
+                g.members.insert(cert.key_id(), cert);
             }
         }
         g.invites = saved
@@ -387,7 +471,11 @@ impl Group {
                 })
             })
             .collect();
-        g.pending = saved.pending.into_iter().map(|p| (p.key, p)).collect();
+        for p in saved.pending {
+            if let Ok(pk) = PublicKey::from_bytes(&p.key.0) {
+                g.pending.insert(pk.id(), p);
+            }
+        }
         Ok(g)
     }
 
@@ -399,6 +487,7 @@ impl Group {
             return;
         };
         let saved = Saved {
+            founder: self.trust.founder().cloned(),
             admins: self.trust.chain_base64(),
             crl: self.trust.crl().map(|c| B64(c.to_bytes())),
             members: self.members.values().map(|c| B64(c.to_bytes())).collect(),
@@ -420,7 +509,6 @@ impl Group {
         }
     }
 
-    /// For the log
     fn label(&self) -> String {
         self.id.short()
     }
@@ -429,16 +517,23 @@ impl Group {
         cx.log(&format!("[{}] {m}", self.label()));
     }
 
-    /// The session `index` of member `k` ended
-    fn gone(&mut self, cx: &mut Ctx, index: u32, k: PublicKey) {
+    fn maybe_learn_founder(&mut self, founder: Option<&[u8]>) {
+        if let Some(fb) = founder
+            && let Ok(fpk) = AdminPublicKey::from_bytes(fb)
+            && let Ok(true) = self.trust.set_founder(fpk)
+        {
+            self.dirty = true;
+        }
+    }
+
+    fn gone(&mut self, cx: &mut Ctx, index: u32, k: KeyId) {
         if self.online.get(&k).is_some_and(|o| o.index == index) {
             self.online.remove(&k);
             self.push_member(cx, k);
         }
     }
 
-    /// A service's entry (clients aren't in the directory)
-    fn directory_entry(&self, k: &PublicKey) -> Option<Member> {
+    fn directory_entry(&self, k: &KeyId) -> Option<Member> {
         let cert = self.members.get(k)?;
         if cert.role != Role::Service || self.trust.check(cert, now_ms()).is_err() {
             return None;
@@ -451,8 +546,7 @@ impl Group {
         })
     }
 
-    /// Tells every registered member that `k` changed
-    fn push_member(&mut self, cx: &mut Ctx, k: PublicKey) {
+    fn push_member(&mut self, cx: &mut Ctx, k: KeyId) {
         let Some(member) = self.directory_entry(&k) else {
             return;
         };
@@ -468,25 +562,22 @@ impl Group {
         }
     }
 
-    fn is_member(&self, k: &PublicKey) -> bool {
+    fn is_member(&self, k: &KeyId) -> bool {
         self.members
             .get(k)
             .is_some_and(|c| self.trust.check(c, now_ms()).is_ok())
     }
 
-    fn role(&self, k: &PublicKey) -> Option<Role> {
+    fn role(&self, k: &KeyId) -> Option<Role> {
         self.members.get(k).map(|c| c.role)
     }
 
-    /// The admin lists, for one that knows up to `seq`
     fn lists_since(&self, seq: u64) -> Vec<Vec<u8>> {
         self.trust.since(seq).iter().map(Admins::to_bytes).collect()
     }
 
-    /// Closes the sessions of the members the trust refuses now (their
-    /// certificate's signer is no admin)
     fn drop_refused(&mut self, cx: &mut Ctx) {
-        let refused: Vec<PublicKey> = self
+        let refused: Vec<KeyId> = self
             .online
             .keys()
             .filter(|k| !self.is_member(k))
@@ -503,44 +594,45 @@ impl Group {
         }
     }
 
-    fn message(&mut self, cx: &mut Ctx, index: u32, from: PublicKey, m: ToRelay) {
+    fn message(&mut self, cx: &mut Ctx, index: u32, from: KeyId, peer_key: PublicKey, m: ToRelay) {
         let id = m.id();
         match m {
             ToRelay::Register {
                 id,
                 cert,
                 admins,
+                founder,
                 endpoints,
             } => {
+                self.maybe_learn_founder(founder.as_deref());
                 let shown = match Cert::from_bytes(&cert) {
-                    Ok(c) if c.key == from && c.collective == self.id => c,
+                    Ok(c) if c.key_id() == from && c.key == peer_key && c.collective == self.id => c,
                     _ => return cx.error(index, Some(id), "not a certificate for this key"),
                 };
-                // the one held here, if it was signed again since
+                let now = now_ms();
                 let held = self
                     .members
                     .get(&from)
                     .filter(|c| {
                         c.role == shown.role
-                            && c.issued_ms > shown.issued_ms
-                            && self.trust.check(c, now_ms()).is_ok()
+                            && (c.issued_ms > shown.issued_ms || self.trust.check(&shown, now).is_err())
+                            && self.trust.check(c, now).is_ok()
                     })
                     .cloned();
                 let cert = match held {
                     Some(c) => c,
                     None => {
-                        if let Err(e) = self.trust.check(&shown, now_ms()) {
+                        if let Err(e) = self.trust.check(&shown, now) {
                             return cx.error(index, Some(id), e.to_string());
                         }
                         shown.clone()
                     }
                 };
-                // a name is one key's, among the clients or the services
                 if let Some(other) = self
                     .members
                     .values()
-                    .find(|c| c.name == cert.name && c.role == cert.role && c.key != from)
-                    .map(|c| (c.key, c.issued_ms))
+                    .find(|c| c.name == cert.name && c.role == cert.role && c.key_id() != from)
+                    .map(|c| (c.key_id(), c.issued_ms))
                 {
                     if other.1 > cert.issued_ms {
                         return cx.error(
@@ -550,6 +642,12 @@ impl Group {
                         );
                     }
                     self.members.remove(&other.0);
+                    if let Some(o) = self.online.remove(&other.0)
+                        && let Some(c) = cx.conns.get_mut(&o.index)
+                    {
+                        c.member = None;
+                        c.session.close("name taken by newer certificate");
+                    }
                 }
                 if let Some(old) = self.online.get(&from).map(|o| o.index)
                     && old != index
@@ -560,19 +658,20 @@ impl Group {
                         c.session.close("replaced");
                     }
                 }
-                self.pending.remove(&from);
+                let changed = self.members.get(&from) != Some(&cert) || self.pending.remove(&from).is_some();
                 let name = cert.name.clone();
                 let role = cert.role;
                 let renewed = (cert != shown).then(|| cert.to_bytes());
                 self.members.insert(from, cert);
-                self.dirty = true;
-                let mut endpoints = endpoints;
-                endpoints.truncate(MAX_ENDPOINTS);
+                if changed {
+                    self.dirty = true;
+                }
+                let endpoints = sanitize_endpoints(endpoints);
                 self.online.insert(from, Online { index, endpoints });
                 let c = cx.conns.get_mut(&index).unwrap();
                 c.member = Some(from);
+                c.authed = true;
                 let observed = c.session.path.udp().map(|a| a.to_string());
-                // what it needs to check the others, before it asks
                 if admins < self.trust.admins_seq() {
                     let lists = self.lists_since(admins);
                     cx.send(index, &FromRelay::Admins { lists });
@@ -594,19 +693,29 @@ impl Group {
                 self.log(cx, &format!("{role} {name} registered ({})", from.short()));
                 self.push_member(cx, from);
             }
-            ToRelay::Endpoints { mut endpoints } => {
+            ToRelay::Endpoints { endpoints } => {
                 let Some(k) = cx.conns[&index].member else {
                     return;
                 };
-                endpoints.truncate(MAX_ENDPOINTS);
+                let endpoints = sanitize_endpoints(endpoints);
                 if let Some(o) = self.online.get_mut(&k) {
+                    if o.endpoints == endpoints {
+                        return;
+                    }
                     o.endpoints = endpoints;
                 }
                 self.push_member(cx, k);
             }
-            ToRelay::Directory { id, cert } => {
+            ToRelay::Directory {
+                id,
+                cert,
+                founder,
+                cursor,
+            } => {
+                self.maybe_learn_founder(founder.as_deref());
                 if let Some(cert) = cert.and_then(|c| Cert::from_bytes(&c).ok())
-                    && cert.key == from
+                    && cert.key_id() == from
+                    && cert.key == peer_key
                     && self.trust.check(&cert, now_ms()).is_ok()
                     && !self.members.contains_key(&from)
                 {
@@ -616,26 +725,61 @@ impl Group {
                 if !self.is_member(&from) {
                     return cx.error(index, Some(id), "not a member");
                 }
-                let mut keys: Vec<PublicKey> = self.members.keys().copied().collect();
+                if let Some(c) = cx.conns.get_mut(&index) {
+                    c.authed = true;
+                }
+                let mut keys: Vec<KeyId> = self.members.keys().copied().collect();
                 keys.sort();
-                let members = keys
-                    .iter()
-                    .filter_map(|k| self.directory_entry(k))
-                    .collect();
-                cx.send(index, &FromRelay::Directory { id, members });
+                let start = (cursor as usize).min(keys.len());
+                let mut members = Vec::new();
+                let mut budget = 0usize;
+                let mut next_idx = start;
+                for (offset, k) in keys[start..].iter().enumerate() {
+                    next_idx = start + offset + 1;
+                    let Some(entry) = self.directory_entry(k) else {
+                        continue;
+                    };
+                    let est = entry.cert.len()
+                        + entry.endpoints.iter().map(|e| e.addr.len() + e.kind.len() + 16).sum::<usize>()
+                        + 64;
+                    if !members.is_empty() && budget + est > PAGE_BUDGET {
+                        next_idx = start + offset;
+                        break;
+                    }
+                    budget += est;
+                    members.push(entry);
+                }
+                let more = next_idx < keys.len();
+                cx.send(
+                    index,
+                    &FromRelay::Directory {
+                        id,
+                        members,
+                        more,
+                        next_cursor: if more { next_idx as u64 } else { 0 },
+                    },
+                );
             }
-            ToRelay::Join { id, token, name } => self.join(cx, index, from, id, &token, &name),
+            ToRelay::Join { id, token, name } => {
+                self.join(cx, index, from, peer_key, id, &token, &name)
+            }
             ToRelay::Admin {
                 id,
                 op,
                 signer,
+                founder,
                 sig,
             } => {
+                self.maybe_learn_founder(founder.as_deref());
                 let hash = &cx.conns[&index].session.hash;
-                if !self.trust.is_admin(&signer)
-                    || !signer.verify(&control::admin_signed(hash, &op), &sig)
-                {
+                let Some(signer_pk) = self.trust.admin_key(&signer) else {
                     return cx.error(index, Some(id), "not signed by an admin");
+                };
+                if !signer_pk.verify(&control::admin_signed(hash, &op), &sig) {
+                    return cx.error(index, Some(id), "not signed by an admin");
+                }
+                if let Some(c) = cx.conns.get_mut(&index) {
+                    c.authed = true;
                 }
                 match control::from_bytes::<AdminOp>(&op) {
                     Ok(op) => self.admin(cx, index, id, op),
@@ -650,11 +794,13 @@ impl Group {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn join(
         &mut self,
         cx: &mut Ctx,
         index: u32,
-        from: PublicKey,
+        from: KeyId,
+        peer_key: PublicKey,
         id: u64,
         token: &[u8; 16],
         name: &str,
@@ -665,12 +811,19 @@ impl Group {
         if let Some(p) = self.pending.get(&from)
             && let Some(cert) = p.approved.clone()
         {
+            let Some(founder) = self.trust.founder().map(AdminPublicKey::to_bytes) else {
+                return cx.error(index, Some(id), "founder key unavailable");
+            };
             let admins = self.lists_since(0);
+            if let Some(c) = cx.conns.get_mut(&index) {
+                c.authed = true;
+            }
             return cx.send(
                 index,
                 &FromRelay::Welcome {
                     id,
                     cert: cert.0,
+                    founder,
                     admins,
                 },
             );
@@ -691,15 +844,15 @@ impl Group {
             .any(|c| c.name == name && c.role == inv.role)
             || self
                 .pending
-                .values()
-                .any(|p| p.name == name && p.role == inv.role && p.key != from)
+                .iter()
+                .any(|(k, p)| p.name == name && p.role == inv.role && *k != from)
         {
             return cx.error(index, Some(id), format!("{name} is taken"));
         }
         self.pending.insert(
             from,
             SavedPending {
-                key: from,
+                key: B64(peer_key.to_bytes()),
                 role: inv.role,
                 name: name.clone(),
                 at_ms: now,
@@ -710,6 +863,7 @@ impl Group {
         self.dirty = true;
         if let Some(c) = cx.conns.get_mut(&index) {
             c.join = Some(id);
+            c.authed = true;
         }
         self.log(
             cx,
@@ -752,6 +906,9 @@ impl Group {
                         certs: Vec::new(),
                         crl: None,
                         admins: Vec::new(),
+                        founder: None,
+                        more: false,
+                        next_cursor: 0,
                     },
                 );
             }
@@ -760,11 +917,14 @@ impl Group {
                     .pending
                     .values()
                     .filter(|p| p.approved.is_none())
-                    .map(|p| Pending {
-                        key: p.key,
-                        role: p.role,
-                        name: p.name.clone(),
-                        at_ms: p.at_ms,
+                    .filter_map(|p| {
+                        let key = PublicKey::from_bytes(&p.key.0).ok()?;
+                        Some(Pending {
+                            key,
+                            role: p.role,
+                            name: p.name.clone(),
+                            at_ms: p.at_ms,
+                        })
                     })
                     .collect();
                 pending.sort_by_key(|p| p.at_ms);
@@ -777,6 +937,9 @@ impl Group {
                         certs: Vec::new(),
                         crl: None,
                         admins: Vec::new(),
+                        founder: None,
+                        more: false,
+                        next_cursor: 0,
                     },
                 );
             }
@@ -788,7 +951,8 @@ impl Group {
                 if let Err(e) = self.trust.check(&cert, now_ms()) {
                     return cx.error(index, Some(id), e.to_string());
                 }
-                let Some(p) = self.pending.get_mut(&cert.key) else {
+                let key = cert.key_id();
+                let Some(p) = self.pending.get_mut(&key) else {
                     return cx.error(index, Some(id), "no such request");
                 };
                 if p.role != cert.role || p.name != cert.name {
@@ -797,27 +961,28 @@ impl Group {
                 let hash = p.token_hash.clone();
                 p.approved = Some(B64(cert.to_bytes()));
                 self.invites.retain(|i| hash.0 != i.token_hash);
-                let key = cert.key;
                 self.log(cx, &format!("{} {} approved", cert.role, cert.name));
                 self.members.insert(key, cert.clone());
                 self.dirty = true;
-                // the identity waiting: welcome
                 let waiting: Vec<(u32, u64)> = cx
                     .conns
                     .iter()
-                    .filter(|(_, c)| c.group == self.hint && c.session.peer == key)
+                    .filter(|(_, c)| c.group == self.id && c.session.peer == key)
                     .filter_map(|(i, c)| c.join.map(|j| (*i, j)))
                     .collect();
                 let admins = self.lists_since(0);
-                for (i, j) in waiting {
-                    cx.send(
-                        i,
-                        &FromRelay::Welcome {
-                            id: j,
-                            cert: cert.to_bytes(),
-                            admins: admins.clone(),
-                        },
-                    );
+                if let Some(founder) = self.trust.founder().map(AdminPublicKey::to_bytes) {
+                    for (i, j) in waiting {
+                        cx.send(
+                            i,
+                            &FromRelay::Welcome {
+                                id: j,
+                                cert: cert.to_bytes(),
+                                founder: founder.clone(),
+                                admins: admins.clone(),
+                            },
+                        );
+                    }
                 }
                 Self::admin_ok(cx, index, id);
             }
@@ -843,7 +1008,6 @@ impl Group {
                     self.members.remove(k);
                     self.pending.remove(k);
                     if let Some(o) = self.online.remove(k) {
-                        // it learns why first
                         cx.send(o.index, &FromRelay::Crl { crl: text.clone() });
                         if let Some(c) = cx.conns.get_mut(&o.index) {
                             c.member = None;
@@ -868,18 +1032,47 @@ impl Group {
                 self.dirty = true;
                 Self::admin_ok(cx, index, id);
             }
-            AdminOp::State => {
-                let mut certs: Vec<&Cert> = self.members.values().collect();
-                certs.sort_by_key(|c| c.key);
+            AdminOp::State { cursor } => {
+                let mut all_certs: Vec<&Cert> = self.members.values().collect();
+                all_certs.sort_by_key(|c| c.key_id());
+                let start = (cursor as usize).min(all_certs.len());
+                let (founder, crl, admins) = if cursor == 0 {
+                    (
+                        self.trust.founder().map(AdminPublicKey::to_bytes),
+                        self.trust.crl().map(Crl::to_bytes),
+                        self.lists_since(0),
+                    )
+                } else {
+                    (None, None, Vec::new())
+                };
+                let mut budget: usize = founder.as_ref().map_or(0, Vec::len)
+                    + crl.as_ref().map_or(0, Vec::len)
+                    + admins.iter().map(Vec::len).sum::<usize>();
+                let mut certs = Vec::new();
+                let mut next_idx = start;
+                for (offset, c) in all_certs[start..].iter().enumerate() {
+                    let b = c.to_bytes();
+                    if !certs.is_empty() && budget + b.len() + 16 > PAGE_BUDGET {
+                        next_idx = start + offset;
+                        break;
+                    }
+                    budget += b.len() + 16;
+                    certs.push(b);
+                    next_idx = start + offset + 1;
+                }
+                let more = next_idx < all_certs.len();
                 cx.send(
                     index,
                     &FromRelay::AdminOk {
                         id,
                         pending: Vec::new(),
                         invites: Vec::new(),
-                        certs: certs.iter().map(|c| c.to_bytes()).collect(),
-                        crl: self.trust.crl().map(|c| c.to_bytes()),
-                        admins: self.lists_since(0),
+                        certs,
+                        crl,
+                        admins,
+                        founder,
+                        more,
+                        next_cursor: if more { next_idx as u64 } else { 0 },
                     },
                 );
             }
@@ -889,8 +1082,6 @@ impl Group {
         }
     }
 
-    /// A new admin list, and what is signed again in place of what the
-    /// admins it drops signed: certificates, the revocation list
     fn new_admins(
         &mut self,
         cx: &mut Ctx,
@@ -918,7 +1109,6 @@ impl Group {
                 return cx.error(index, Some(id), e.to_string());
             }
         }
-        // what it leaves signed by an admin who goes
         if trust.crl().is_some_and(|c| !trust.is_admin(&c.signer)) {
             return cx.error(
                 index,
@@ -935,7 +1125,7 @@ impl Group {
             if let Err(e) = trust.check(&c, now_ms()) {
                 return cx.error(index, Some(id), e.to_string());
             }
-            let Some(old) = self.members.get(&c.key) else {
+            let Some(old) = self.members.get(&c.key_id()) else {
                 return cx.error(index, Some(id), format!("{}: not one known here", c.name));
             };
             if old.role != c.role || old.name != c.name {
@@ -968,7 +1158,7 @@ impl Group {
             }
         }
         for c in renewed {
-            let k = c.key;
+            let k = c.key_id();
             let bytes = c.to_bytes();
             self.members.insert(k, c);
             if let Some(o) = self.online.get(&k) {
@@ -981,7 +1171,6 @@ impl Group {
     }
 }
 
-/// An `admin_ok` with nothing in it
 fn ok(id: u64) -> FromRelay {
     FromRelay::AdminOk {
         id,
@@ -990,12 +1179,16 @@ fn ok(id: u64) -> FromRelay {
         certs: Vec::new(),
         crl: None,
         admins: Vec::new(),
+        founder: None,
+        more: false,
+        next_cursor: 0,
     }
 }
 
 struct Server {
-    me: Identity,
-    groups: HashMap<Hint, Group>,
+    keys: RelayKeys,
+    groups: HashMap<CollectiveId, Group>,
+    hints: HashMap<(Suite, Hint), CollectiveId>,
     commands: Arc<Mutex<Vec<Command>>>,
     poll: Poll,
     udp: Vec<UdpSocket>,
@@ -1003,11 +1196,16 @@ struct Server {
     tcp_conns: HashMap<Token, TcpConn>,
     tcp_by_addr: HashMap<SocketAddr, Token>,
     next_token: usize,
+    pending_hs: HashMap<u32, PendingHandshake>,
     conns: HashMap<u32, Conn>,
     seen_inits: HashMap<[u8; 32], Instant>,
+    reassembler: Reassembler,
+    cookies: CookieSecret,
+    rng: Random,
     state: Option<PathBuf>,
     log: Option<Log>,
     out: VecDeque<(PathAddr, Vec<u8>)>,
+    next_recheck: Instant,
 }
 
 impl Server {
@@ -1026,9 +1224,13 @@ impl Server {
             poll.registry()
                 .register(t, if i == 0 { TCP4 } else { TCP6 }, Interest::READABLE)?;
         }
+        let now = Instant::now();
+        let mut rng = Random::new(random());
+        let cookies = CookieSecret::new(now, &mut rng);
         let mut s = Server {
-            me: config.key,
+            keys: config.keys,
             groups: HashMap::new(),
+            hints: HashMap::new(),
             commands,
             poll,
             udp,
@@ -1036,11 +1238,16 @@ impl Server {
             tcp_conns: HashMap::new(),
             tcp_by_addr: HashMap::new(),
             next_token: FIRST_CONN,
+            pending_hs: HashMap::new(),
             conns: HashMap::new(),
             seen_inits: HashMap::new(),
+            reassembler: Reassembler::new(),
+            cookies,
+            rng,
             state: config.state,
             log: config.log,
             out: VecDeque::new(),
+            next_recheck: now + RECHECK_EVERY,
         };
         for c in config.collectives {
             s.serve(c)?;
@@ -1054,25 +1261,50 @@ impl Server {
         }
     }
 
-    fn serve(&mut self, id: CollectiveId) -> Result<()> {
-        let g = Group::load(&self.me.public, id, self.state.as_deref())?;
-        if let Some(other) = self.groups.get(&g.hint) {
-            if other.id == id {
-                return Ok(());
+    fn alloc_index(&mut self) -> u32 {
+        loop {
+            let idx = self.rng.u32();
+            if idx != 0
+                && !self.conns.contains_key(&idx)
+                && !self.pending_hs.contains_key(&idx)
+            {
+                return idx;
             }
-            return Err(Error::Config(format!("{id}: the same hint as {}", other.id)));
+        }
+    }
+
+    fn serve(&mut self, id: CollectiveId) -> Result<()> {
+        if self.groups.contains_key(&id) {
+            return Ok(());
+        }
+        let g = Group::load(id, self.state.as_deref())?;
+        let new_hints: Vec<(Suite, Hint)> = self
+            .keys
+            .suites()
+            .map(|(suite, key)| (suite, noise::relay_hint(&key.id, &id)))
+            .collect();
+        for &(suite, hint) in &new_hints {
+            if let Some(&other) = self.hints.get(&(suite, hint))
+                && other != id
+            {
+                return Err(Error::Config(format!("{id}: the same hint as {other}")));
+            }
+        }
+        for k in new_hints {
+            self.hints.insert(k, id);
         }
         self.log(&format!("serving collective {id}"));
-        self.groups.insert(g.hint, g);
+        self.groups.insert(id, g);
         Ok(())
     }
 
     fn unserve(&mut self, id: CollectiveId) {
-        let hint = noise::relay_hint(&self.me.public, &id);
-        let Some(mut g) = self.groups.remove(&hint) else {
+        let Some(mut g) = self.groups.remove(&id) else {
             return;
         };
-        for c in self.conns.values_mut().filter(|c| c.group == hint) {
+        self.hints.retain(|_, v| *v != id);
+        self.pending_hs.retain(|_, p| p.group != id);
+        for c in self.conns.values_mut().filter(|c| c.group == id) {
             c.member = None;
             c.session.close("collective not served");
         }
@@ -1141,7 +1373,6 @@ impl Server {
                                     let p = buf[..n].to_vec();
                                     self.packet(now, PathAddr::Udp(canonical(from)), &p);
                                 }
-                                // the ICMP error of an earlier datagram (Windows)
                                 Err(e) if collective_node::netif::is_transient(&e) => {}
                                 Err(_) => break,
                             }
@@ -1150,7 +1381,7 @@ impl Server {
                     TCP4 | TCP6 => {
                         let i = if ev.token() == TCP4 { 0 } else { 1 };
                         while let Ok((s, addr)) = self.tcp[i].accept() {
-                            self.add_tcp(s, canonical(addr));
+                            self.add_tcp(s, canonical(addr), now);
                         }
                     }
                     t => self.tcp_event(t, now, ev.is_readable()),
@@ -1170,7 +1401,10 @@ impl Server {
         self.save();
     }
 
-    fn add_tcp(&mut self, mut stream: TcpStream, addr: SocketAddr) {
+    fn add_tcp(&mut self, mut stream: TcpStream, addr: SocketAddr, now: Instant) {
+        if self.tcp_conns.len() >= MAX_TCP_CONNS {
+            return;
+        }
         let token = Token(self.next_token);
         self.next_token += 1;
         if self
@@ -1182,7 +1416,11 @@ impl Server {
             return;
         }
         let _ = stream.set_nodelay(true);
-        self.tcp_by_addr.insert(addr, token);
+        if let Some(old) = self.tcp_by_addr.insert(addr, token)
+            && let Some(mut c) = self.tcp_conns.remove(&old)
+        {
+            let _ = self.poll.registry().deregister(&mut c.stream);
+        }
         self.tcp_conns.insert(
             token,
             TcpConn {
@@ -1190,6 +1428,7 @@ impl Server {
                 addr,
                 rbuf: Vec::new(),
                 wbuf: VecDeque::new(),
+                last: now,
             },
         );
     }
@@ -1211,7 +1450,14 @@ impl Server {
                             dead = true;
                             break;
                         }
-                        Ok(n) => c.rbuf.extend_from_slice(&tmp[..n]),
+                        Ok(n) => {
+                            if c.rbuf.len() + n > MAX_TCP_RBUF {
+                                dead = true;
+                                break;
+                            }
+                            c.rbuf.extend_from_slice(&tmp[..n]);
+                            c.last = now;
+                        }
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == ErrorKind::Interrupted => {}
                         Err(_) => {
@@ -1220,8 +1466,12 @@ impl Server {
                         }
                     }
                 }
-                while c.rbuf.len() >= 2 {
+                while !dead && c.rbuf.len() >= 2 {
                     let len = u16::from_be_bytes([c.rbuf[0], c.rbuf[1]]) as usize;
+                    if len > MAX_RELAY_PACKET {
+                        dead = true;
+                        break;
+                    }
                     if c.rbuf.len() < 2 + len {
                         break;
                     }
@@ -1229,16 +1479,24 @@ impl Server {
                     c.rbuf.drain(..2 + len);
                 }
             }
-            if flush_tcp(c).is_err() {
+            if !dead && flush_tcp(c).is_err() {
                 dead = true;
             }
         }
         for p in packets {
             self.packet(now, PathAddr::Tcp(addr), &p);
         }
-        if dead && let Some(mut c) = self.tcp_conns.remove(&t) {
+        if dead {
+            self.remove_tcp(t);
+        }
+    }
+
+    fn remove_tcp(&mut self, t: Token) {
+        if let Some(mut c) = self.tcp_conns.remove(&t) {
             let _ = self.poll.registry().deregister(&mut c.stream);
-            self.tcp_by_addr.remove(&c.addr);
+            if self.tcp_by_addr.get(&c.addr) == Some(&t) {
+                self.tcp_by_addr.remove(&c.addr);
+            }
             let path = PathAddr::Tcp(c.addr);
             for conn in self.conns.values_mut() {
                 if conn.session.path == path {
@@ -1250,9 +1508,24 @@ impl Server {
 
     fn packet(&mut self, now: Instant, from: PathAddr, data: &[u8]) {
         match wire::parse_packet(data) {
-            Some(Packet::RelayInit { sender, hint, msg1 }) => {
-                self.on_init(now, from, sender, hint, msg1)
-            }
+            Some(Packet::RelayInit {
+                suite,
+                sender,
+                hint,
+                cookie,
+                frag_idx,
+                frag_cnt,
+                payload,
+            }) => self.on_init(now, from, suite, sender, hint, cookie, frag_idx, frag_cnt, payload),
+            Some(Packet::Resp {
+                suite,
+                sender,
+                receiver,
+                step: 3,
+                frag_idx,
+                frag_cnt,
+                payload,
+            }) => self.on_msg3(now, from, suite, sender, receiver, frag_idx, frag_cnt, payload),
             Some(Packet::Data {
                 receiver,
                 counter,
@@ -1273,51 +1546,160 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_init(
         &mut self,
         now: Instant,
         from: PathAddr,
+        suite: Suite,
         sender: u32,
         hint: Hint,
-        msg1: &[u8; noise::MSG1],
+        cookie: [u8; 16],
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &[u8],
     ) {
-        let eph: [u8; 32] = msg1[..32].try_into().unwrap();
-        if self.seen_inits.contains_key(&eph) || self.conns.len() >= MAX_SESSIONS {
-            return;
-        }
-        // a collective not served here: no answer
-        let Some(g) = self.groups.get(&hint) else {
+        let Some(&group_id) = self.hints.get(&(suite, hint)) else {
             return;
         };
-        let Some((peer, msg2, keys)) = noise::respond(&self.me, &g.prologue, msg1, random()) else {
+        let Some(me) = self.keys.for_suite(suite).cloned() else {
             return;
         };
-        self.seen_inits.insert(eph, now);
-        if g.trust.revoked(&peer) {
+        // Stateless cookie gate over UDP for multi-fragment (PQ) inits or under load
+        if matches!(from, PathAddr::Udp(_))
+            && (frag_cnt > 1 || self.pending_hs.len() >= COOKIE_THRESHOLD)
+            && !self.cookies.verify(from, sender, &cookie)
+        {
+            if frag_idx == 0
+                && let Some(c) = self.cookies.make(from, sender)
+            {
+                self.out.push_back((from, wire::cookie_packet(sender, c)));
+            }
             return;
         }
-        let index = u32::from_le_bytes(random());
-        let session = Session::new(
-            peer,
-            false,
+        if self.conns.len() >= MAX_SESSIONS || self.pending_hs.len() >= MAX_PENDING_HS {
+            return;
+        }
+        let Some(msg1) = self.reassembler.push(
+            now,
+            FragKey {
+                from,
+                kind: wire::RELAY_INIT,
+                suite,
+                sender,
+                receiver: 0,
+                step: 1,
+            },
+            frag_idx,
+            frag_cnt,
+            payload,
+        ) else {
+            return;
+        };
+        let dedup = noise::msg1_dedup_key(&msg1);
+        if self.seen_inits.contains_key(&dedup) {
+            return;
+        }
+        let prologue = noise::prologue(Kind::Relay, suite, &group_id);
+        let Some((msg2, resp)) = RelayResponder::accept(&me, &prologue, &msg1, self.rng.bytes())
+        else {
+            return;
+        };
+        if self.seen_inits.len() < MAX_SEEN_INITS {
+            self.seen_inits.insert(dedup, now);
+        }
+        let index = self.alloc_index();
+        for pkt in wire::resp_packets(suite, index, sender, 2, &msg2) {
+            self.out.push_back((from, pkt));
+        }
+        self.pending_hs.insert(
             index,
-            sender,
-            keys,
+            PendingHandshake {
+                resp,
+                suite,
+                group: group_id,
+                remote_index: sender,
+                from,
+                started: now,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_msg3(
+        &mut self,
+        now: Instant,
+        from: PathAddr,
+        suite: Suite,
+        sender: u32,
+        receiver: u32,
+        frag_idx: u8,
+        frag_cnt: u8,
+        payload: &[u8],
+    ) {
+        let Some(p) = self.pending_hs.get(&receiver) else {
+            return;
+        };
+        if p.suite != suite || p.remote_index != sender || p.from != from {
+            return;
+        }
+        let Some(msg3) = self.reassembler.push(
+            now,
+            FragKey {
+                from,
+                kind: wire::RESP,
+                suite,
+                sender,
+                receiver,
+                step: 3,
+            },
+            frag_idx,
+            frag_cnt,
+            payload,
+        ) else {
+            return;
+        };
+        let Some(mut p) = self.pending_hs.remove(&receiver) else {
+            return;
+        };
+        let Some(done) = p.resp.handle_msg3(&msg3) else {
+            return;
+        };
+        let Some(g) = self.groups.get(&p.group) else {
+            return;
+        };
+        let peer_id = done.peer.id();
+        if g.trust.revoked(&peer_id) {
+            return;
+        }
+        if let Some(msg4) = done.msg4 {
+            for pkt in wire::resp_packets(suite, receiver, p.remote_index, 4, &msg4) {
+                self.out.push_back((from, pkt));
+            }
+        }
+        let session = Session::new(
+            peer_id,
+            false,
+            receiver,
+            p.remote_index,
+            done.keys,
             from,
             MAX_RELAY_PACKET,
             false,
             now,
-            Random::new(random()),
+            self.rng.fork(),
         );
-        self.out.push_back((from, wire::resp(index, sender, &msg2)));
         self.conns.insert(
-            index,
+            receiver,
             Conn {
                 session,
+                ctrl_out: ControlQueue::default(),
                 decoder: Decoder::default(),
-                group: hint,
+                group: p.group,
+                peer_key: done.peer,
                 member: None,
                 join: None,
+                authed: false,
             },
         );
     }
@@ -1326,6 +1708,9 @@ impl Server {
         let Some(c) = self.conns.get_mut(&index) else {
             return;
         };
+        if !c.ctrl_out.flush(&mut c.session, now) {
+            c.session.close("control stream closed");
+        }
         let mut events = Vec::new();
         while let Some(e) = c.session.poll_event() {
             events.push(e);
@@ -1342,22 +1727,25 @@ impl Server {
             }
         }
         let from = c.session.peer;
+        let peer_key = c.peer_key.clone();
         let member = c.member;
-        let hint = c.group;
+        let group_id = c.group;
         for e in events {
             match e {
                 Event::Datagram(d) => {
-                    // only to a member of the same collective, between a
-                    // client and a service
                     if let Some(me) = member
                         && d.len() > 33
                         && d[0] == FORWARD_TO
                     {
-                        let to = PublicKey(d[1..33].try_into().unwrap());
-                        let Some(g) = self.groups.get(&hint) else {
+                        let to = KeyId(d[1..33].try_into().unwrap());
+                        let Some(g) = self.groups.get(&group_id) else {
                             continue;
                         };
-                        if g.role(&me).is_none() || g.role(&me) == g.role(&to) {
+                        if !g.is_member(&me)
+                            || !g.is_member(&to)
+                            || g.role(&me).is_none()
+                            || g.role(&me) == g.role(&to)
+                        {
                             continue;
                         }
                         if let Some(o) = g.online.get(&to)
@@ -1386,8 +1774,8 @@ impl Server {
                         conns: &mut self.conns,
                         log: &self.log,
                     };
-                    match self.groups.get_mut(&hint) {
-                        Some(g) => g.message(&mut cx, index, from, m),
+                    match self.groups.get_mut(&group_id) {
+                        Some(g) => g.message(&mut cx, index, from, peer_key.clone(), m),
                         None => break,
                     }
                 }
@@ -1423,16 +1811,47 @@ impl Server {
     }
 
     fn tick(&mut self, now: Instant) {
+        self.cookies.maybe_rotate(now, &mut self.rng);
+        self.reassembler.prune(now);
         self.seen_inits
             .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(10));
+        self.pending_hs
+            .retain(|_, p| now.saturating_duration_since(p.started) < UNCONFIRMED);
+
+        let idle_tcp: Vec<Token> = self
+            .tcp_conns
+            .iter()
+            .filter(|(_, c)| now.saturating_duration_since(c.last) >= TCP_IDLE)
+            .map(|(t, _)| *t)
+            .collect();
+        for t in idle_tcp {
+            self.remove_tcp(t);
+        }
+
+        if self.next_recheck <= now {
+            self.next_recheck = now + RECHECK_EVERY;
+            let mut cx = Ctx {
+                conns: &mut self.conns,
+                log: &self.log,
+            };
+            for g in self.groups.values_mut() {
+                g.drop_refused(&mut cx);
+            }
+        }
+
         let idxs: Vec<u32> = self.conns.keys().copied().collect();
         for i in idxs {
-            let c = self.conns.get_mut(&i).unwrap();
-            c.session.tick(now);
-            if !c.session.confirmed
-                && now.saturating_duration_since(c.session.started) >= UNCONFIRMED
-            {
-                c.session.close("unconfirmed");
+            if let Some(c) = self.conns.get_mut(&i) {
+                c.session.tick(now);
+                if !c.session.confirmed
+                    && now.saturating_duration_since(c.session.started) >= UNCONFIRMED
+                {
+                    c.session.close("unconfirmed");
+                } else if !c.authed
+                    && now.saturating_duration_since(c.session.started) >= UNAUTH_TIMEOUT
+                {
+                    c.session.close("unauthenticated");
+                }
             }
             self.after(now, i);
         }
@@ -1441,7 +1860,10 @@ impl Server {
     fn transmit(&mut self, now: Instant) {
         let idxs: Vec<u32> = self.conns.keys().copied().collect();
         for i in idxs {
-            let c = self.conns.get_mut(&i).unwrap();
+            let Some(c) = self.conns.get_mut(&i) else {
+                continue;
+            };
+            let _ = c.ctrl_out.flush(&mut c.session, now);
             while let Some(p) = c.session.poll_transmit(now) {
                 self.out.push_back(p);
             }
@@ -1452,21 +1874,25 @@ impl Server {
         while let Some((to, data)) = self.out.pop_front() {
             match to {
                 PathAddr::Udp(a) => {
-                    let i = if a.is_ipv4() { 0 } else { 1 };
-                    if let Some(u) = self.udp.get(i) {
+                    if let Some(u) = self
+                        .udp
+                        .iter()
+                        .find(|u| u.local_addr().is_ok_and(|l| l.is_ipv4() == a.is_ipv4()))
+                    {
                         let _ = u.send_to(&data, a);
                     }
                 }
                 PathAddr::Tcp(a) => {
-                    let Some(t) = self.tcp_by_addr.get(&a) else {
+                    let Some(&t) = self.tcp_by_addr.get(&a) else {
                         continue;
                     };
-                    let c = self.tcp_conns.get_mut(t).unwrap();
+                    let c = self.tcp_conns.get_mut(&t).unwrap();
                     if c.wbuf.len() + data.len() + 2 > TCP_WBUF {
                         continue;
                     }
                     c.wbuf.extend(&(data.len() as u16).to_be_bytes());
                     c.wbuf.extend(&data);
+                    c.last = now;
                     let _ = flush_tcp(c);
                 }
                 PathAddr::Relay => {}

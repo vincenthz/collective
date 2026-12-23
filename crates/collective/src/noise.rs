@@ -123,6 +123,27 @@ pub fn prologue(kind: Kind, suite: Suite, collective: &CollectiveId) -> Vec<u8> 
     p
 }
 
+/// Domain-separated Noise prologue for an in-session ephemeral re-handshake,
+/// chaining the previous handshake hash and strictly increasing key epoch.
+pub fn rekey_prologue(
+    kind: Kind,
+    suite: Suite,
+    collective: &CollectiveId,
+    prev_hash: &[u8],
+    epoch: u64,
+) -> Vec<u8> {
+    let mut p = b"collective rekey 1".to_vec();
+    p.push(match kind {
+        Kind::Peer => 1,
+        Kind::Relay => 2,
+    });
+    p.push(suite.code());
+    p.extend_from_slice(&collective.0);
+    p.extend_from_slice(prev_hash);
+    p.extend_from_slice(&epoch.to_be_bytes());
+    p
+}
+
 /// Which collective an init to a relay is for: a relay serves several, and
 /// must know the prologue before it can read the init. Bound to the relay's
 /// 32-byte KeyId so observers don't learn the collective id or link relays.
@@ -562,7 +583,8 @@ pub enum RelayInitStep {
     NeedMsg4 { msg3: Vec<u8> },
 }
 
-type ReadRelayMsg2 = Box<dyn FnOnce(&[u8]) -> Option<(RelayInitStep, Option<ReadRelayMsg4>)> + Send>;
+type ReadRelayMsg2 =
+    Box<dyn FnOnce(&[u8]) -> Option<(PublicKey, RelayInitStep, Option<ReadRelayMsg4>)> + Send>;
 type ReadRelayMsg4 = Box<dyn FnOnce(&[u8]) -> Option<Keys> + Send>;
 
 /// Initiator side of a member-to-relay `XX` / `pqXX` handshake.
@@ -571,6 +593,7 @@ pub struct RelayInitiator {
     suite: Suite,
     me: Identity,
     expected_relay: KeyId,
+    relay_key: Option<PublicKey>,
     prologue: Vec<u8>,
     seed: [u8; 32],
     on_msg2: Option<ReadRelayMsg2>,
@@ -599,6 +622,7 @@ impl RelayInitiator {
                 suite: me.suite(),
                 me: me.clone(),
                 expected_relay,
+                relay_key: None,
                 prologue: prologue.to_vec(),
                 seed,
                 on_msg2: Some(on_msg2),
@@ -614,6 +638,11 @@ impl RelayInitiator {
 
     pub fn awaiting_msg4(&self) -> bool {
         self.on_msg4.is_some()
+    }
+
+    /// The relay's verified static public key, learned upon processing msg2
+    pub fn relay_key(&self) -> Option<&PublicKey> {
+        self.relay_key.as_ref()
     }
 
     /// Processes msg2 from the relay, verifies `relay_static.id() == expected_relay`,
@@ -632,7 +661,8 @@ impl RelayInitiator {
             }
         };
         match f(msg2) {
-            Some((step, next4)) => {
+            Some((pk, step, next4)) => {
+                self.relay_key = Some(pk);
                 self.on_msg4 = next4;
                 Some(step)
             }
@@ -679,6 +709,7 @@ fn relay_start_once(
                 let (msg3, t) = hs.write_message_3(static_key).ok()?;
                 let keys = wrap_keys(t, TransportSend::Xx25519, TransportRecv::Xx25519);
                 Some((
+                    pk,
                     RelayInitStep::Done {
                         msg3: msg3.to_vec(),
                         keys,
@@ -705,6 +736,7 @@ fn relay_start_once(
                 let (msg3, t) = hs.write_message_3(static_key).ok()?;
                 let keys = wrap_keys(t, TransportSend::Xx448, TransportRecv::Xx448);
                 Some((
+                    pk,
                     RelayInitStep::Done {
                         msg3: msg3.to_vec(),
                         keys,
@@ -737,6 +769,7 @@ fn relay_start_once(
                     Some(wrap_keys(t, TransportSend::PqXx768, TransportRecv::PqXx768))
                 });
                 Some((
+                    pk,
                     RelayInitStep::NeedMsg4 {
                         msg3: msg3.to_vec(),
                     },
@@ -768,6 +801,7 @@ fn relay_start_once(
                     Some(wrap_keys(t, TransportSend::PqXx1024, TransportRecv::PqXx1024))
                 });
                 Some((
+                    pk,
                     RelayInitStep::NeedMsg4 {
                         msg3: msg3.to_vec(),
                     },

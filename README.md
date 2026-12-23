@@ -38,10 +38,11 @@ with blocking calls and threads: sockets on a poll loop, streams as
   or, for an admin, a client certificate it signs itself.
 - **Sessions**: Noise `IK`/`pqIK` between a client and a service and
   `XX`/`pqXX` with the relay (ChaCha20-Poly1305, BLAKE2s/BLAKE2b), with
-  handshake fragmentation and stateless anti-amplification cookies over
-  UDP; multiplexed streams over UDP with QUIC-like reliability (acks,
-  loss recovery, NewReno, per-stream flow control), TCP when UDP doesn't
-  get through.
+  handshake fragmentation, stateless anti-amplification cookies over UDP,
+  and seamless timer-driven ephemeral re-handshakes (`IK`/`pqIK` every
+  1 hour); multiplexed streams over UDP with QUIC-like reliability (acks,
+  loss recovery, NewReno, packet pacing, per-stream and connection-level
+  flow control), TCP when UDP doesn't get through.
 - **Discovery**: the relay's directory (services' keys, names, endpoints:
   their local addresses, the address the relay sees, a port mapped on the
   router by PCP, NAT-PMP or UPnP); the endpoints remembered from before.
@@ -246,7 +247,5 @@ mapping.
 
 - Several relays: one for now, though the directory leaves room for a home
   relay per member.
-- Re-handshakes on a timer.
-- Connection-level flow control and pacing.
 - Hard NATs (symmetric on both sides): that goes through the relay. There
   is no birthday probing.

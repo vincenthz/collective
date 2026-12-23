@@ -62,6 +62,8 @@ pub struct Config {
     pub portmap: bool,
     /// `HOST:PORT`s where this machine can be reached too
     pub advertise: Vec<String>,
+    /// override the ephemeral re-handshake interval (None: protocol default, 1 hour)
+    pub rekey_after: Option<Duration>,
     /// a line for each thing that happens
     pub log: Option<Log>,
 }
@@ -78,6 +80,7 @@ impl Config {
             direct: true,
             portmap: true,
             advertise: Vec::new(),
+            rekey_after: None,
             log: None,
         }
     }
@@ -222,6 +225,9 @@ impl Node {
             os::now_ms(),
             os::random(),
         )?;
+        if let Some(d) = config.rekey_after {
+            core.set_rekey_after(d);
+        }
         if let Some(saved) = saved {
             core.load_saved(now, saved);
         }

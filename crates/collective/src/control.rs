@@ -81,6 +81,18 @@ pub enum PeerMsg {
     Admins {
         lists: Vec<Vec<u8>>,
     },
+    /// Initiator starts an ephemeral re-handshake for key `epoch`
+    RekeyInit {
+        epoch: u64,
+        index: u32,
+        msg: Vec<u8>,
+    },
+    /// Responder answers an ephemeral re-handshake for key `epoch`
+    RekeyResp {
+        epoch: u64,
+        index: u32,
+        msg: Vec<u8>,
+    },
     Unknown,
 }
 
@@ -122,6 +134,12 @@ pub enum ToRelay {
         founder: Option<Vec<u8>>,
         sig: Vec<u8>,
     },
+    /// Initiator starts an ephemeral re-handshake for key `epoch`
+    RekeyInit {
+        epoch: u64,
+        index: u32,
+        msg: Vec<u8>,
+    },
     /// a message this side doesn't know (its `id`, when it has one)
     Unknown {
         id: Option<u64>,
@@ -136,7 +154,7 @@ impl ToRelay {
             | ToRelay::Join { id, .. }
             | ToRelay::Admin { id, .. } => Some(*id),
             ToRelay::Unknown { id } => *id,
-            ToRelay::Endpoints { .. } => None,
+            ToRelay::Endpoints { .. } | ToRelay::RekeyInit { .. } => None,
         }
     }
 }
@@ -244,6 +262,12 @@ pub enum FromRelay {
         addr: String,
     },
     Replaced {},
+    /// Responder answers an ephemeral re-handshake for key `epoch`
+    RekeyResp {
+        epoch: u64,
+        index: u32,
+        msg: Vec<u8>,
+    },
     Unknown,
 }
 
@@ -429,6 +453,18 @@ impl Message for PeerMsg {
             PeerMsg::Admins { lists } => {
                 Fields::tagged(w, "t", "admins").field("lists", lists);
             }
+            PeerMsg::RekeyInit { epoch, index, msg } => {
+                Fields::tagged(w, "t", "rekey_init")
+                    .field("epoch", epoch)
+                    .field("index", &(*index as u64))
+                    .field("msg", msg);
+            }
+            PeerMsg::RekeyResp { epoch, index, msg } => {
+                Fields::tagged(w, "t", "rekey_resp")
+                    .field("epoch", epoch)
+                    .field("index", &(*index as u64))
+                    .field("msg", msg);
+            }
             PeerMsg::Unknown => {
                 Fields::tagged(w, "t", "unknown");
             }
@@ -453,6 +489,16 @@ impl Message for PeerMsg {
             "crl" => PeerMsg::Crl { crl: m.req("crl")? },
             "admins" => PeerMsg::Admins {
                 lists: m.req("lists")?,
+            },
+            "rekey_init" => PeerMsg::RekeyInit {
+                epoch: m.req("epoch")?,
+                index: u32::try_from(m.req::<u64>("index")?).map_err(|_| Bad)?,
+                msg: m.req("msg")?,
+            },
+            "rekey_resp" => PeerMsg::RekeyResp {
+                epoch: m.req("epoch")?,
+                index: u32::try_from(m.req::<u64>("index")?).map_err(|_| Bad)?,
+                msg: m.req("msg")?,
             },
             _ => PeerMsg::Unknown,
         })
@@ -511,6 +557,12 @@ impl Message for ToRelay {
                     .opt("founder", founder)
                     .field("sig", sig);
             }
+            ToRelay::RekeyInit { epoch, index, msg } => {
+                Fields::tagged(w, "t", "rekey_init")
+                    .field("epoch", epoch)
+                    .field("index", &(*index as u64))
+                    .field("msg", msg);
+            }
             ToRelay::Unknown { id } => {
                 Fields::tagged(w, "t", "unknown").opt("id", id);
             }
@@ -546,6 +598,11 @@ impl Message for ToRelay {
                 signer: m.req("signer")?,
                 founder: m.opt("founder")?,
                 sig: m.req("sig")?,
+            },
+            "rekey_init" => ToRelay::RekeyInit {
+                epoch: m.req("epoch")?,
+                index: u32::try_from(m.req::<u64>("index")?).map_err(|_| Bad)?,
+                msg: m.req("msg")?,
             },
             _ => ToRelay::Unknown {
                 id: m.opt("id").ok().flatten(),
@@ -709,6 +766,12 @@ impl Message for FromRelay {
             FromRelay::Replaced {} => {
                 Fields::tagged(w, "t", "replaced");
             }
+            FromRelay::RekeyResp { epoch, index, msg } => {
+                Fields::tagged(w, "t", "rekey_resp")
+                    .field("epoch", epoch)
+                    .field("index", &(*index as u64))
+                    .field("msg", msg);
+            }
             FromRelay::Unknown => {
                 Fields::tagged(w, "t", "unknown");
             }
@@ -764,6 +827,11 @@ impl Message for FromRelay {
                 addr: m.req("addr")?,
             },
             "replaced" => FromRelay::Replaced {},
+            "rekey_resp" => FromRelay::RekeyResp {
+                epoch: m.req("epoch")?,
+                index: u32::try_from(m.req::<u64>("index")?).map_err(|_| Bad)?,
+                msg: m.req("msg")?,
+            },
             _ => FromRelay::Unknown,
         })
     }
@@ -943,6 +1011,26 @@ mod tests {
             endpoints: vec![ep.clone()],
         });
         round(PeerMsg::NeedAdmins { since: 2 });
+        round(PeerMsg::RekeyInit {
+            epoch: 1,
+            index: 42,
+            msg: vec![9; 96],
+        });
+        round(PeerMsg::RekeyResp {
+            epoch: 1,
+            index: 99,
+            msg: vec![8; 48],
+        });
+        round(ToRelay::RekeyInit {
+            epoch: 2,
+            index: 123,
+            msg: vec![7; 3200],
+        });
+        round(FromRelay::RekeyResp {
+            epoch: 2,
+            index: 456,
+            msg: vec![6; 2100],
+        });
         round(ToRelay::Register {
             id: 1,
             cert: vec![2; 100],

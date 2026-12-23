@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::ranges::Ranges;
 
-/// What a reader may have outstanding: the receive window
+/// What a reader may have outstanding per stream: the stream receive window
 pub const WINDOW: u64 = 1 << 20;
-/// What a writer may have unacked
+/// What a reader may have outstanding across all application streams combined
+pub const CONN_WINDOW: u64 = 4 << 20;
+/// What a writer may have unacked per stream
 pub const SEND_BUFFER: usize = 1 << 20;
 
 #[derive(Debug, Default)]
@@ -73,36 +75,59 @@ impl SendHalf {
         self.buf.len()
     }
 
+    /// Total bytes ever sent on this stream (the `final_size` if reset now)
+    pub fn next_offset(&self) -> u64 {
+        self.next
+    }
+
     fn fin_pending(&self) -> bool {
         self.finishing && !self.fin_acked && (!self.fin_sent || self.fin_lost)
     }
 
     pub fn wants_send(&self) -> bool {
+        self.wants_send_with(u64::MAX)
+    }
+
+    /// Like [`Self::wants_send`], respecting a connection-level send credit
+    /// (`conn_avail`) for fresh data. Retransmissions and `FIN` need no credit.
+    pub fn wants_send_with(&self, conn_avail: u64) -> bool {
         if self.reset.is_some() {
             return false;
         }
         !self.lost.is_empty()
-            || (self.next < self.end() && self.next < self.peer_max)
+            || (self.next < self.end() && self.next < self.peer_max && conn_avail > 0)
             || (self.fin_pending() && self.next == self.end())
     }
 
     /// The next piece to send, at most `max` bytes: (offset, data, fin)
     pub fn next_frame(&mut self, max: usize) -> Option<(u64, Vec<u8>, bool)> {
+        self.next_frame_with(max, u64::MAX)
+            .map(|(off, data, fin, _)| (off, data, fin))
+    }
+
+    /// The next piece to send, at most `max` bytes and at most `conn_avail`
+    /// fresh bytes: `(offset, data, fin, new_bytes_sent)`.
+    /// Retransmissions consume 0 fresh bytes.
+    pub fn next_frame_with(
+        &mut self,
+        max: usize,
+        conn_avail: u64,
+    ) -> Option<(u64, Vec<u8>, bool, usize)> {
         if self.reset.is_some() {
             return None;
         }
         let end = self.end();
-        let (off, len) = if let Some(r) = self.lost.pop_first(max as u64) {
-            (r.start, (r.end - r.start) as usize)
+        let (off, len, fresh) = if let Some(r) = self.lost.pop_first(max as u64) {
+            (r.start, (r.end - r.start) as usize, 0)
         } else {
             let limit = end.min(self.peer_max);
-            let len = (limit.saturating_sub(self.next) as usize).min(max);
+            let len = (limit.saturating_sub(self.next).min(conn_avail) as usize).min(max);
             if len == 0 && !(self.fin_pending() && self.next == end) {
                 return None;
             }
             let off = self.next;
             self.next += len as u64;
-            (off, len)
+            (off, len, len)
         };
         let start = (off - self.base) as usize;
         let data: Vec<u8> = self.buf.range(start..start + len).copied().collect();
@@ -111,7 +136,7 @@ impl SendHalf {
             self.fin_sent = true;
             self.fin_lost = false;
         }
-        Some((off, data, fin))
+        Some((off, data, fin, fresh))
     }
 
     pub fn on_acked(&mut self, off: u64, len: usize, fin: bool) {
@@ -180,6 +205,8 @@ pub struct RecvHalf {
     ready: VecDeque<u8>,
     /// all bytes before this one received
     next: u64,
+    /// highest byte offset ever received on this stream
+    highest: u64,
     consumed: u64,
     /// what we granted
     max: u64,
@@ -201,8 +228,18 @@ impl RecvHalf {
         }
     }
 
-    pub fn on_data(&mut self, off: u64, data: &[u8], fin: bool) -> Result<(), FlowError> {
-        let end = off + data.len() as u64;
+    pub fn highest(&self) -> u64 {
+        self.highest
+    }
+
+    pub fn has_final_size(&self) -> bool {
+        self.fin.is_some() || self.reset.is_some()
+    }
+
+    /// Processes a stream data frame. Returns `(highest_delta, consumed_delta)`
+    /// for connection-level flow control accounting.
+    pub fn on_data(&mut self, off: u64, data: &[u8], fin: bool) -> Result<(u64, u64), FlowError> {
+        let end = off.checked_add(data.len() as u64).ok_or(FlowError)?;
         if end > self.max {
             return Err(FlowError);
         }
@@ -211,11 +248,30 @@ impl RecvHalf {
         {
             return Err(FlowError);
         }
+        if fin && end < self.highest {
+            return Err(FlowError);
+        }
+        if self.reset.is_some() {
+            // Final size was fixed at reset; reject anything beyond it.
+            if end > self.highest || (fin && end != self.highest) {
+                return Err(FlowError);
+            }
+            return Ok((0, 0));
+        }
         if fin {
             self.fin = Some(end);
         }
-        if self.reset.is_some() || self.stopped || end <= self.next {
-            return Ok(());
+        let highest_delta = end.saturating_sub(self.highest);
+        if highest_delta > 0 {
+            self.highest = end;
+        }
+        if self.stopped {
+            let consumed_delta = self.highest.saturating_sub(self.consumed);
+            self.consumed = self.highest;
+            return Ok((highest_delta, consumed_delta));
+        }
+        if end <= self.next {
+            return Ok((highest_delta, 0));
         }
         let skip = self.next.saturating_sub(off) as usize;
         let off = off + skip as u64;
@@ -268,7 +324,35 @@ impl RecvHalf {
                 self.next = e;
             }
         }
-        Ok(())
+        Ok((highest_delta, 0))
+    }
+
+    /// Processes a peer `RESET_STREAM` with `final_size`.
+    /// Returns `(highest_delta, consumed_delta)` for connection-level flow control.
+    pub fn on_reset(&mut self, code: u64, final_size: u64) -> Result<(u64, u64), FlowError> {
+        if final_size > self.max || final_size < self.highest {
+            return Err(FlowError);
+        }
+        if let Some(f) = self.fin
+            && f != final_size
+        {
+            return Err(FlowError);
+        }
+        if self.reset.is_some() {
+            if final_size != self.highest {
+                return Err(FlowError);
+            }
+            return Ok((0, 0));
+        }
+        let highest_delta = final_size - self.highest;
+        let consumed_delta = final_size - self.consumed;
+        self.highest = final_size;
+        self.consumed = final_size;
+        self.reset = Some(code);
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.ready.clear();
+        Ok((highest_delta, consumed_delta))
     }
 
     pub fn readable(&self) -> bool {
@@ -319,11 +403,16 @@ impl RecvHalf {
         self.reset.is_some() || self.stopped || self.ended()
     }
 
-    pub fn do_stop(&mut self) {
+    /// Discards buffered data and returns bytes newly marked consumed for
+    /// connection-level flow control.
+    pub fn do_stop(&mut self) -> u64 {
         self.stopped = true;
         self.pending.clear();
         self.pending_bytes = 0;
         self.ready.clear();
+        let delta = self.highest.saturating_sub(self.consumed);
+        self.consumed = self.highest;
+        delta
     }
 }
 
@@ -448,5 +537,52 @@ mod tests {
         }
         assert!(off >= 3 * WINDOW - 1000, "{off}");
         assert!(updates >= 5);
+    }
+
+    #[test]
+    fn conn_credit_and_retransmits() {
+        let mut s = SendHalf::new(WINDOW);
+        s.write(b"abcdefghij");
+        // Only 4 bytes of connection credit
+        let (off, d, fin, fresh) = s.next_frame_with(100, 4).unwrap();
+        assert_eq!((off, d.as_slice(), fin, fresh), (0, &b"abcd"[..], false, 4));
+        assert!(!s.wants_send_with(0));
+        assert!(s.next_frame_with(100, 0).is_none());
+
+        // Lost data retransmits even with 0 connection credit and consumes 0 fresh bytes
+        s.on_lost(0, 4, false);
+        assert!(s.wants_send_with(0));
+        let (off, d, fin, fresh) = s.next_frame_with(100, 0).unwrap();
+        assert_eq!((off, d.as_slice(), fin, fresh), (0, &b"abcd"[..], false, 0));
+
+        // Grant rest, then FIN sends even at 0 connection credit
+        let (off, d, fin, fresh) = s.next_frame_with(100, 100).unwrap();
+        assert_eq!((off, d.as_slice(), fin, fresh), (4, &b"efghij"[..], false, 6));
+        s.finish();
+        assert!(s.wants_send_with(0));
+        let (off, d, fin, fresh) = s.next_frame_with(100, 0).unwrap();
+        assert_eq!((off, d.len(), fin, fresh), (10, 0, true, 0));
+    }
+
+    #[test]
+    fn recv_reset_and_stop_accounting() {
+        let mut r = RecvHalf::new();
+        assert_eq!(r.on_data(0, b"hello", false).unwrap(), (5, 0));
+        // Out of order bytes at offset 10..15 advance highest to 15
+        assert_eq!(r.on_data(10, b"world", false).unwrap(), (10, 0));
+        let mut buf = [0; 3];
+        assert_eq!(r.read(&mut buf), Read::Data(3));
+        // Reset with final_size=20: highest_delta=5 (15->20), consumed_delta=17 (3->20)
+        assert_eq!(r.on_reset(7, 20).unwrap(), (5, 17));
+        // Duplicate matching reset is a no-op; conflicting reset is an error
+        assert_eq!(r.on_reset(7, 20).unwrap(), (0, 0));
+        assert!(r.on_reset(7, 21).is_err());
+
+        // Stop followed by late data and reset
+        let mut r = RecvHalf::new();
+        assert_eq!(r.on_data(0, b"abcde", false).unwrap(), (5, 0));
+        assert_eq!(r.do_stop(), 5);
+        assert_eq!(r.on_data(5, b"fgh", false).unwrap(), (3, 3));
+        assert_eq!(r.on_reset(0, 12).unwrap(), (4, 4));
     }
 }

@@ -3,16 +3,16 @@
 //! congestion window, the streams and datagrams, and, between members, the
 //! paths: which ones work, and which one to use.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use crate::keys::KeyId;
-use crate::noise::{Keys, TAG};
+use crate::noise::{Keys, TAG, TransportRecv, TransportSend};
 use crate::random::Random;
 use crate::ranges::Ranges;
-use crate::recovery::{MAX_ACK_DELAY, NewReno, Rtt};
-use crate::stream::{Read, Stream, WINDOW};
+use crate::recovery::{MAX_ACK_DELAY, NewReno, Pacer, Rtt};
+use crate::stream::{CONN_WINDOW, Read, Stream, WINDOW};
 use crate::wire::{self, Ack, DATA_HEADER, Frame, PathAddr};
 
 /// The control stream
@@ -31,6 +31,14 @@ const MAX_DATAGRAMS: usize = 256;
 pub const KEEPALIVE: Duration = Duration::from_secs(10);
 pub const DEAD: Duration = Duration::from_secs(30);
 pub const IDLE: Duration = Duration::from_secs(120);
+/// Default interval between ephemeral re-handshakes (1 hour)
+pub const REKEY_AFTER: Duration = Duration::from_secs(3600);
+/// Also trigger an ephemeral re-handshake after this many packets sent in one key epoch
+pub const REKEY_AFTER_PACKETS: u64 = 1 << 24;
+/// How long previous-epoch receive keys remain valid for in-flight packets
+const KEY_GRACE: Duration = DEAD;
+/// How long staged responder keys wait for the initiator's confirming packet
+const STAGED_TIMEOUT: Duration = DEAD;
 const IN_USE: Duration = Duration::from_secs(45);
 const PROBE_EVERY: Duration = Duration::from_secs(20);
 const HEARTBEAT: Duration = Duration::from_secs(3);
@@ -109,6 +117,8 @@ pub enum Event {
     Observed(SocketAddr),
     /// UDP doesn't get through: try TCP to these
     WantTcp(Vec<SocketAddr>),
+    /// Ephemeral re-handshake completed for key epoch
+    Rekeyed(u64),
     Closed(String),
 }
 
@@ -121,9 +131,11 @@ enum SentFrame {
         fin: bool,
     },
     MaxStreamData(u64),
+    MaxData,
     Reset {
         id: u64,
         code: u64,
+        final_size: u64,
     },
     Stop {
         id: u64,
@@ -142,9 +154,70 @@ struct Sent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Queued {
     MaxStreamData(u64),
-    Reset { id: u64, code: u64 },
+    MaxData,
+    Reset { id: u64, code: u64, final_size: u64 },
     Stop { id: u64, code: u64 },
     Ping,
+}
+
+struct RecvSlot {
+    local_index: u32,
+    recv: TransportRecv,
+    received: Ranges,
+    recv_floor: u64,
+    recv_base: Option<u64>,
+}
+
+impl RecvSlot {
+    fn new(local_index: u32, recv: TransportRecv, recv_base: Option<u64>) -> RecvSlot {
+        RecvSlot {
+            local_index,
+            recv,
+            received: Ranges::new(),
+            recv_floor: 0,
+            recv_base,
+        }
+    }
+
+    fn decrypt(
+        &mut self,
+        counter: u64,
+        header: &[u8],
+        ct: &[u8],
+        max_packet: usize,
+    ) -> Option<Vec<u8>> {
+        if counter == u64::MAX
+            || counter < self.recv_floor
+            || self.received.contains(counter)
+            || ct.len() > max_packet
+        {
+            return None;
+        }
+        let mut plain = vec![0; ct.len()];
+        let n = self.recv.decrypt_at(counter, header, ct, &mut plain).ok()?;
+        plain.truncate(n);
+        self.received.insert(counter..counter + 1);
+        let largest = self.received.max().unwrap_or(0);
+        if largest >= REPLAY_WINDOW && largest - REPLAY_WINDOW > self.recv_floor {
+            self.recv_floor = largest - REPLAY_WINDOW;
+            self.received.remove_below(self.recv_floor);
+        }
+        Some(plain)
+    }
+}
+
+struct StagedKey {
+    epoch: u64,
+    remote_index: u32,
+    send: TransportSend,
+    recv: RecvSlot,
+    hash: Vec<u8>,
+    started: Instant,
+}
+
+struct PrevRecv {
+    slot: RecvSlot,
+    expires: Instant,
 }
 
 /// What a stream write can't do
@@ -161,26 +234,40 @@ pub struct Session {
     pub initiator: bool,
     pub local_index: u32,
     pub remote_index: u32,
+    /// initial handshake hash (stable across rekeys, used for session binding)
     pub hash: Vec<u8>,
-    keys: Keys,
+    /// latest key epoch's handshake hash (chained into the next rekey prologue)
+    rekey_hash: Vec<u8>,
+    key_epoch: u64,
+    last_rekey: Instant,
+    rekey_after: Duration,
+    rekey_enabled: bool,
+    rekey_in_flight: bool,
+    send_keys: TransportSend,
+    send_base: u64,
+    send_base_acked: bool,
+    curr_recv: RecvSlot,
+    prev_recv: Option<PrevRecv>,
+    staged: Option<StagedKey>,
+    retired_indices: Vec<u32>,
     max_packet: usize,
     pub confirmed: bool,
 
     // receiving
-    received: Ranges,
-    recv_floor: u64,
     to_ack: Ranges,
     ack_dirty: bool,
     unacked_eliciting: u32,
     ack_at: Option<Instant>,
     largest_recv_at: Option<Instant>,
 
-    // sending
+    // sending & pacing
     sent: BTreeMap<u64, Sent>,
     in_flight: usize,
     largest_acked: Option<u64>,
     pub rtt: Rtt,
     cc: NewReno,
+    pacer: Pacer,
+    pace_at: Option<Instant>,
     pto_count: u32,
     last_eliciting: Option<Instant>,
     loss_time: Option<Instant>,
@@ -190,7 +277,7 @@ pub struct Session {
     challenges: VecDeque<(PathAddr, [u8; 8])>,
     datagrams: VecDeque<Vec<u8>>,
 
-    // streams
+    // streams & connection-level flow control (applies to all non-CONTROL streams)
     streams: BTreeMap<u64, Stream>,
     next_stream: u64,
     peer_streams_seen: BTreeSet<u64>,
@@ -198,6 +285,13 @@ pub struct Session {
     /// streams whose state changed, for the application
     pub touched: BTreeSet<u64>,
     send_cursor: u64,
+    conn_sent: u64,
+    conn_send_max: u64,
+    conn_recv_highest: u64,
+    conn_consumed: u64,
+    conn_recv_max: u64,
+    /// stopped app streams already forgotten before receiving FIN/RESET_STREAM: id -> highest
+    stopped_streams: HashMap<u64, u64>,
 
     // paths
     pub path: PathAddr,
@@ -239,18 +333,29 @@ impl Session {
     ) -> Session {
         let mut streams = BTreeMap::new();
         streams.insert(CONTROL, Stream::new());
+        let hash = keys.hash;
         Session {
             random,
             peer,
             initiator,
             local_index,
             remote_index,
-            hash: keys.hash.clone(),
-            keys,
+            rekey_hash: hash.clone(),
+            hash,
+            key_epoch: 0,
+            last_rekey: now,
+            rekey_after: REKEY_AFTER,
+            rekey_enabled: false,
+            rekey_in_flight: false,
+            send_keys: keys.send,
+            send_base: 0,
+            send_base_acked: true,
+            curr_recv: RecvSlot::new(local_index, keys.recv, Some(0)),
+            prev_recv: None,
+            staged: None,
+            retired_indices: Vec::new(),
             max_packet,
             confirmed: initiator,
-            received: Ranges::new(),
-            recv_floor: 0,
             to_ack: Ranges::new(),
             ack_dirty: false,
             unacked_eliciting: 0,
@@ -261,6 +366,8 @@ impl Session {
             largest_acked: None,
             rtt: Rtt::default(),
             cc: NewReno::new(max_packet),
+            pacer: Pacer::new(max_packet, now),
+            pace_at: None,
             pto_count: 0,
             last_eliciting: None,
             loss_time: None,
@@ -275,6 +382,12 @@ impl Session {
             opened: VecDeque::new(),
             touched: BTreeSet::new(),
             send_cursor: 0,
+            conn_sent: 0,
+            conn_send_max: CONN_WINDOW,
+            conn_recv_highest: 0,
+            conn_consumed: 0,
+            conn_recv_max: CONN_WINDOW,
+            stopped_streams: HashMap::new(),
             path,
             probing,
             paths: Vec::new(),
@@ -310,6 +423,146 @@ impl Session {
         &self.paths
     }
 
+    pub fn key_epoch(&self) -> u64 {
+        self.key_epoch
+    }
+
+    pub fn rekey_hash(&self) -> &[u8] {
+        &self.rekey_hash
+    }
+
+    pub fn set_rekey_after(&mut self, d: Duration) {
+        self.rekey_after = d;
+    }
+
+    /// Enables or disables timer-driven re-handshakes (enabled once verified/registered)
+    pub fn set_rekey_enabled(&mut self, enabled: bool) {
+        self.rekey_enabled = enabled;
+    }
+
+    /// Marks whether an initiator re-handshake is currently in flight
+    pub fn set_rekey_in_flight(&mut self, in_flight: bool) {
+        self.rekey_in_flight = in_flight;
+    }
+
+    /// True if the session is ready to start or accept a new ephemeral re-handshake
+    pub fn can_rekey(&self) -> bool {
+        self.closed.is_none()
+            && self.close.is_none()
+            && self.send_base_acked
+            && !self.rekey_in_flight
+            && self.staged.is_none()
+    }
+
+    /// True on the initiator when the re-handshake timer or packet threshold has fired
+    pub fn rekey_due(&self, now: Instant) -> bool {
+        self.initiator
+            && self.rekey_enabled
+            && self.can_rekey()
+            && (now.saturating_duration_since(self.last_rekey) >= self.rekey_after
+                || self.send_keys.next_counter() >= REKEY_AFTER_PACKETS)
+    }
+
+    fn next_send_pn(&self) -> u64 {
+        self.send_base + self.send_keys.next_counter()
+    }
+
+    /// Initiator installs completed re-handshake keys immediately, keeping the
+    /// previous receive keys for `KEY_GRACE` so in-flight packets still decrypt.
+    pub fn activate_rekey(
+        &mut self,
+        epoch: u64,
+        local_index: u32,
+        remote_index: u32,
+        keys: Keys,
+        now: Instant,
+    ) {
+        let old_curr = std::mem::replace(
+            &mut self.curr_recv,
+            RecvSlot::new(local_index, keys.recv, None),
+        );
+        if let Some(older) = self.prev_recv.replace(PrevRecv {
+            slot: old_curr,
+            expires: now + KEY_GRACE,
+        }) {
+            self.retired_indices.push(older.slot.local_index);
+        }
+        let new_base = self.next_send_pn();
+        self.local_index = local_index;
+        self.remote_index = remote_index;
+        self.send_keys = keys.send;
+        self.send_base = new_base;
+        self.send_base_acked = false;
+        self.rekey_hash = keys.hash;
+        self.key_epoch = epoch;
+        self.last_rekey = now;
+        self.rekey_in_flight = false;
+        if !self.queued.contains(&Queued::Ping) {
+            self.queued.push_back(Queued::Ping);
+        }
+        self.events.push_back(Event::Rekeyed(epoch));
+    }
+
+    /// Responder stages new re-handshake keys for decryption; sending switches
+    /// once the initiator sends the first valid packet under the new keys.
+    pub fn stage_rekey(
+        &mut self,
+        epoch: u64,
+        local_index: u32,
+        remote_index: u32,
+        keys: Keys,
+        now: Instant,
+    ) {
+        if let Some(old) = self.staged.replace(StagedKey {
+            epoch,
+            remote_index,
+            send: keys.send,
+            recv: RecvSlot::new(local_index, keys.recv, None),
+            hash: keys.hash,
+            started: now,
+        }) {
+            self.retired_indices.push(old.recv.local_index);
+        }
+    }
+
+    /// Old wire local indices whose grace/staging window expired
+    pub fn take_retired_indices(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.retired_indices)
+    }
+
+    /// All wire local indices currently bound to this session (active, staged, grace)
+    pub fn local_indices(&self) -> Vec<u32> {
+        let mut out = vec![self.curr_recv.local_index];
+        if let Some(p) = &self.prev_recv {
+            out.push(p.slot.local_index);
+        }
+        if let Some(s) = &self.staged {
+            out.push(s.recv.local_index);
+        }
+        out
+    }
+
+    pub fn conn_send_window(&self) -> u64 {
+        self.conn_send_max
+    }
+
+    pub fn conn_recv_window(&self) -> u64 {
+        self.conn_recv_max
+    }
+
+    pub fn conn_receive_window() -> u64 {
+        CONN_WINDOW
+    }
+
+    fn maybe_update_conn_window(&mut self) {
+        if self.conn_recv_max.saturating_sub(self.conn_consumed) < CONN_WINDOW / 2 {
+            self.conn_recv_max = self.conn_consumed + CONN_WINDOW;
+            if !self.queued.contains(&Queued::MaxData) {
+                self.queued.push_back(Queued::MaxData);
+            }
+        }
+    }
+
     /// Closes it: a close frame goes out, then it's gone
     pub fn close(&mut self, reason: &str) {
         if self.closed.is_none() && self.close.is_none() {
@@ -333,32 +586,60 @@ impl Session {
 
     // ---- receiving
 
-    /// A data packet for this session, from `from`
-    pub fn handle(&mut self, now: Instant, from: PathAddr, counter: u64, header: &[u8], ct: &[u8]) {
-        if self.closed.is_some()
-            || counter == u64::MAX
-            || counter < self.recv_floor
-            || self.received.contains(counter)
-            || ct.len() > self.max_packet
-        {
+    /// A data packet for this session, addressed to wire index `receiver`, from `from`
+    pub fn handle(
+        &mut self,
+        now: Instant,
+        from: PathAddr,
+        receiver: u32,
+        counter: u64,
+        header: &[u8],
+        ct: &[u8],
+    ) {
+        if self.closed.is_some() {
             return;
         }
-        let mut plain = vec![0; ct.len()];
-        let Ok(n) = self.keys.recv.decrypt_at(counter, header, ct, &mut plain) else {
+        #[derive(Clone, Copy)]
+        enum Slot {
+            Current,
+            Staged,
+            Prev,
+        }
+        let slot = if receiver == self.curr_recv.local_index {
+            Slot::Current
+        } else if self
+            .staged
+            .as_ref()
+            .is_some_and(|s| s.recv.local_index == receiver)
+        {
+            Slot::Staged
+        } else if self
+            .prev_recv
+            .as_ref()
+            .is_some_and(|p| p.slot.local_index == receiver)
+        {
+            Slot::Prev
+        } else {
             return;
         };
-        plain.truncate(n);
-        self.received.insert(counter..counter + 1);
-        let largest = self.received.max().unwrap_or(0);
-        if largest >= REPLAY_WINDOW && largest - REPLAY_WINDOW > self.recv_floor {
-            self.recv_floor = largest - REPLAY_WINDOW;
-            self.received.remove_below(self.recv_floor);
-        }
-        self.last_recv = now;
-        if !self.confirmed {
-            self.confirmed = true;
-            self.events.push_back(Event::Confirmed);
-        }
+        let plain = match slot {
+            Slot::Current => self.curr_recv.decrypt(counter, header, ct, self.max_packet),
+            Slot::Staged => self
+                .staged
+                .as_mut()
+                .unwrap()
+                .recv
+                .decrypt(counter, header, ct, self.max_packet),
+            Slot::Prev => self
+                .prev_recv
+                .as_mut()
+                .unwrap()
+                .slot
+                .decrypt(counter, header, ct, self.max_packet),
+        };
+        let Some(plain) = plain else {
+            return;
+        };
         let frames = match wire::parse_frames(&plain) {
             Ok(f) => f,
             Err(_) => {
@@ -366,12 +647,79 @@ impl Session {
                 return;
             }
         };
+        // Resolve the packet-number base for this key slot before accounting ACKs
+        let mut declared_base: Option<u64> = None;
+        for f in &frames {
+            if let Frame::PnBase(b) = *f {
+                if let Some(prev) = declared_base
+                    && prev != b
+                {
+                    self.close("conflicting pn base");
+                    return;
+                }
+                declared_base = Some(b);
+            }
+        }
+        let recv_slot = match slot {
+            Slot::Current => &mut self.curr_recv,
+            Slot::Staged => &mut self.staged.as_mut().unwrap().recv,
+            Slot::Prev => &mut self.prev_recv.as_mut().unwrap().slot,
+        };
+        if let Some(b) = declared_base {
+            match recv_slot.recv_base {
+                None => recv_slot.recv_base = Some(b),
+                Some(existing) if existing != b => {
+                    self.close("conflicting pn base");
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        let Some(base) = recv_slot.recv_base else {
+            self.close("missing pn base");
+            return;
+        };
+        let Some(pn) = base.checked_add(counter) else {
+            self.close("packet number overflow");
+            return;
+        };
+
+        // First valid packet under responder's staged key confirms and activates it
+        if matches!(slot, Slot::Staged) {
+            let staged = self.staged.take().unwrap();
+            let old_curr = std::mem::replace(&mut self.curr_recv, staged.recv);
+            if let Some(older) = self.prev_recv.replace(PrevRecv {
+                slot: old_curr,
+                expires: now + KEY_GRACE,
+            }) {
+                self.retired_indices.push(older.slot.local_index);
+            }
+            let new_base = self.next_send_pn();
+            self.local_index = self.curr_recv.local_index;
+            self.remote_index = staged.remote_index;
+            self.send_keys = staged.send;
+            self.send_base = new_base;
+            self.send_base_acked = false;
+            self.rekey_hash = staged.hash;
+            self.key_epoch = staged.epoch;
+            self.last_rekey = now;
+            if !self.queued.contains(&Queued::Ping) {
+                self.queued.push_back(Queued::Ping);
+            }
+            self.events.push_back(Event::Rekeyed(staged.epoch));
+        }
+
+        self.last_recv = now;
+        if !self.confirmed {
+            self.confirmed = true;
+            self.events.push_back(Event::Confirmed);
+        }
         let eliciting = frames.iter().any(|f| f.eliciting());
         if eliciting || frames.iter().any(|f| matches!(f, Frame::Stream { .. })) {
-            if self.to_ack.max().is_none_or(|m| counter > m) {
+            if self.to_ack.max().is_none_or(|m| pn > m) {
                 self.largest_recv_at = Some(now);
             }
-            self.to_ack.insert(counter..counter + 1);
+            self.to_ack.insert(pn..pn + 1);
             self.ack_dirty = true;
             self.unacked_eliciting += 1;
             if self.unacked_eliciting >= 2 {
@@ -390,7 +738,7 @@ impl Session {
 
     fn frame(&mut self, now: Instant, from: PathAddr, f: Frame<'_>) {
         match f {
-            Frame::Padding | Frame::Ping => {}
+            Frame::Padding | Frame::Ping | Frame::PnBase(_) => {}
             Frame::Ack(a) => self.on_ack(now, a),
             Frame::Stream {
                 id,
@@ -398,6 +746,29 @@ impl Session {
                 data,
                 fin,
             } => {
+                if id != CONTROL
+                    && let Some(&prev) = self.stopped_streams.get(&id)
+                {
+                    let Some(end) = offset.checked_add(data.len() as u64) else {
+                        self.close("flow control");
+                        return;
+                    };
+                    if end > prev {
+                        let delta = end - prev;
+                        if self.conn_recv_highest.saturating_add(delta) > self.conn_recv_max {
+                            self.close("connection flow control");
+                            return;
+                        }
+                        self.conn_recv_highest += delta;
+                        self.conn_consumed += delta;
+                        self.stopped_streams.insert(id, end);
+                        self.maybe_update_conn_window();
+                    }
+                    if fin {
+                        self.stopped_streams.remove(&id);
+                    }
+                    return;
+                }
                 if !self.stream_for_peer(id) {
                     return;
                 }
@@ -405,9 +776,23 @@ impl Session {
                     self.last_app = now;
                 }
                 let s = self.streams.get_mut(&id).unwrap();
-                if s.recv.on_data(offset, data, fin).is_err() {
-                    self.close("flow control");
-                    return;
+                let (h_delta, c_delta) = match s.recv.on_data(offset, data, fin) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        self.close("flow control");
+                        return;
+                    }
+                };
+                if id != CONTROL {
+                    if self.conn_recv_highest.saturating_add(h_delta) > self.conn_recv_max {
+                        self.close("connection flow control");
+                        return;
+                    }
+                    self.conn_recv_highest += h_delta;
+                    self.conn_consumed += c_delta;
+                    if c_delta > 0 {
+                        self.maybe_update_conn_window();
+                    }
                 }
                 self.touched.insert(id);
             }
@@ -419,11 +804,57 @@ impl Session {
                     self.touched.insert(id);
                 }
             }
-            Frame::ResetStream { id, code } => {
+            Frame::MaxData(max) => {
+                if max > self.conn_send_max {
+                    self.conn_send_max = max;
+                }
+            }
+            Frame::ResetStream {
+                id,
+                code,
+                final_size,
+            } => {
+                if id != CONTROL
+                    && let Some(prev) = self.stopped_streams.remove(&id)
+                {
+                    if final_size < prev {
+                        self.close("flow control");
+                        return;
+                    }
+                    let delta = final_size - prev;
+                    if self.conn_recv_highest.saturating_add(delta) > self.conn_recv_max {
+                        self.close("connection flow control");
+                        return;
+                    }
+                    self.conn_recv_highest += delta;
+                    self.conn_consumed += delta;
+                    if delta > 0 {
+                        self.maybe_update_conn_window();
+                    }
+                    return;
+                }
                 if self.stream_for_peer(id) {
                     let s = self.streams.get_mut(&id).unwrap();
-                    if s.recv.reset.is_none() {
-                        s.recv.reset = Some(code);
+                    let was_reset = s.recv.reset.is_some();
+                    let (h_delta, c_delta) = match s.recv.on_reset(code, final_size) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            self.close("flow control");
+                            return;
+                        }
+                    };
+                    if id != CONTROL {
+                        if self.conn_recv_highest.saturating_add(h_delta) > self.conn_recv_max {
+                            self.close("connection flow control");
+                            return;
+                        }
+                        self.conn_recv_highest += h_delta;
+                        self.conn_consumed += c_delta;
+                        if c_delta > 0 {
+                            self.maybe_update_conn_window();
+                        }
+                    }
+                    if !was_reset {
                         self.touched.insert(id);
                     }
                 }
@@ -433,9 +864,14 @@ impl Session {
                     && s.send.stopped.is_none()
                     && s.send.reset.is_none()
                 {
+                    let final_size = s.send.next_offset();
                     s.send.stopped = Some(code);
                     s.send.do_reset(code);
-                    self.queued.push_back(Queued::Reset { id, code });
+                    self.queued.push_back(Queued::Reset {
+                        id,
+                        code,
+                        final_size,
+                    });
                     self.touched.insert(id);
                 }
             }
@@ -518,7 +954,10 @@ impl Session {
                 Duration::from_micros(a.delay_us),
             );
         }
-        for (_, p) in newly {
+        for (pn, p) in newly {
+            if !self.send_base_acked && pn >= self.send_base {
+                self.send_base_acked = true;
+            }
             self.in_flight -= p.size;
             self.cc.on_ack(p.size, p.time);
             for f in p.frames {
@@ -585,7 +1024,20 @@ impl Session {
                         self.queued.push_back(Queued::MaxStreamData(id));
                     }
                 }
-                SentFrame::Reset { id, code } => self.queued.push_back(Queued::Reset { id, code }),
+                SentFrame::MaxData => {
+                    if !self.queued.contains(&Queued::MaxData) {
+                        self.queued.push_back(Queued::MaxData);
+                    }
+                }
+                SentFrame::Reset {
+                    id,
+                    code,
+                    final_size,
+                } => self.queued.push_back(Queued::Reset {
+                    id,
+                    code,
+                    final_size,
+                }),
                 SentFrame::Stop { id, code } => self.queued.push_back(Queued::Stop { id, code }),
                 SentFrame::Ack(_) => {}
             }
@@ -743,6 +1195,8 @@ impl Session {
                 self.rtt.update(r, Duration::ZERO);
             }
             self.cc = NewReno::new(self.max_packet);
+            self.pacer.reset(now);
+            self.pace_at = None;
             self.events.push_back(Event::PathChanged(new));
         }
     }
@@ -833,7 +1287,12 @@ impl Session {
             Some(self.last_recv + DEAD),
             Some(self.last_send + KEEPALIVE),
             self.ack_at,
+            self.pace_at,
             self.loss_time.or_else(|| self.pto_deadline()),
+            self.prev_recv.as_ref().map(|p| p.expires),
+            self.staged.as_ref().map(|s| s.started + STAGED_TIMEOUT),
+            (self.initiator && self.rekey_enabled && self.can_rekey())
+                .then_some(self.last_rekey + self.rekey_after),
         ];
         if self.probing {
             t.push(self.next_probe);
@@ -872,6 +1331,21 @@ impl Session {
         if self.closed.is_some() {
             return;
         }
+        if self.pace_at.is_some_and(|t| t <= now) {
+            self.pace_at = None;
+        }
+        if let Some(p) = &self.prev_recv
+            && now >= p.expires
+        {
+            let expired = self.prev_recv.take().unwrap();
+            self.retired_indices.push(expired.slot.local_index);
+        }
+        if let Some(s) = &self.staged
+            && now.saturating_duration_since(s.started) >= STAGED_TIMEOUT
+        {
+            let expired = self.staged.take().unwrap();
+            self.retired_indices.push(expired.recv.local_index);
+        }
         if now.saturating_duration_since(self.last_recv) >= DEAD {
             self.closed_now("timed out".into());
             return;
@@ -906,6 +1380,17 @@ impl Session {
         self.tick_paths(now);
     }
 
+    fn has_paced_data(&self) -> bool {
+        if !self.datagrams.is_empty() {
+            return true;
+        }
+        let conn_avail = self.conn_send_max.saturating_sub(self.conn_sent);
+        self.streams.iter().any(|(&id, s)| {
+            let avail = if id == CONTROL { u64::MAX } else { conn_avail };
+            s.send.wants_send_with(avail)
+        })
+    }
+
     // ---- sending
 
     /// The next packet to send, and where; None when there's nothing
@@ -914,9 +1399,13 @@ impl Session {
             return None;
         }
         // what is queued goes before the close (for a second at most)
+        let conn_avail = self.conn_send_max.saturating_sub(self.conn_sent);
         let pending_send = !self.queued.is_empty()
             || !self.sent.is_empty()
-            || self.streams.values().any(|s| s.send.wants_send());
+            || self.streams.iter().any(|(&id, s)| {
+                let avail = if id == CONTROL { u64::MAX } else { conn_avail };
+                s.send.wants_send_with(avail)
+            });
         let draining = self.close.is_some()
             && self
                 .close_at
@@ -953,7 +1442,12 @@ impl Session {
             Frame::PathChallenge(data).encode(&mut f);
             return self.seal(&f, now).map(|p| (to, p));
         }
-        let budget = self.max_packet - DATA_HEADER - TAG;
+        let pn_base_len = if self.send_base_acked {
+            0
+        } else {
+            wire::pn_base_overhead(self.send_base)
+        };
+        let budget = self.max_packet - DATA_HEADER - TAG - pn_base_len;
         let mut out = Vec::with_capacity(budget);
         let mut frames = Vec::new();
 
@@ -984,9 +1478,26 @@ impl Session {
                     .encode(&mut b);
                     Some(SentFrame::MaxStreamData(id))
                 }
-                Queued::Reset { id, code } => {
-                    Frame::ResetStream { id, code }.encode(&mut b);
-                    Some(SentFrame::Reset { id, code })
+                Queued::MaxData => {
+                    Frame::MaxData(self.conn_recv_max).encode(&mut b);
+                    Some(SentFrame::MaxData)
+                }
+                Queued::Reset {
+                    id,
+                    code,
+                    final_size,
+                } => {
+                    Frame::ResetStream {
+                        id,
+                        code,
+                        final_size,
+                    }
+                    .encode(&mut b);
+                    Some(SentFrame::Reset {
+                        id,
+                        code,
+                        final_size,
+                    })
                 }
                 Queued::Stop { id, code } => {
                     Frame::StopSending { id, code }.encode(&mut b);
@@ -1007,7 +1518,14 @@ impl Session {
             }
         }
 
-        let may_send = self.in_flight + self.max_packet <= self.cc.window || self.probes > 0;
+        let cwnd_ok = self.in_flight + self.max_packet <= self.cc.window;
+        let pace_at = if cwnd_ok && self.probes == 0 && self.has_paced_data() {
+            self.pacer.delay(now, self.cc.window, self.rtt.srtt)
+        } else {
+            None
+        };
+        self.pace_at = pace_at;
+        let may_send = (cwnd_ok && pace_at.is_none()) || self.probes > 0;
         if may_send {
             self.stream_frames(&mut out, &mut frames, budget);
             while let Some(d) = self.datagrams.front() {
@@ -1035,7 +1553,7 @@ impl Session {
             // an ack alone waits for its time, or for something to go with
             return None;
         }
-        let pn = self.keys.send.next_counter();
+        let pn = self.next_send_pn();
         let pkt = self.seal(&out, now)?;
         if ack_len > 0 {
             self.ack_dirty = false;
@@ -1046,6 +1564,7 @@ impl Session {
             self.probes = self.probes.saturating_sub(1);
             self.in_flight += pkt.len();
             self.last_eliciting = Some(now);
+            self.pacer.on_sent(now, pkt.len(), self.cc.window, self.rtt.srtt);
             self.sent.insert(
                 pn,
                 Sent {
@@ -1084,6 +1603,7 @@ impl Session {
 
     fn stream_frames(&mut self, out: &mut Vec<u8>, frames: &mut Vec<SentFrame>, budget: usize) {
         // the control stream first, then the others in turn
+        let conn_avail = self.conn_send_max.saturating_sub(self.conn_sent);
         let mut ids: Vec<u64> = Vec::new();
         if self
             .streams
@@ -1095,7 +1615,7 @@ impl Session {
         let others: Vec<u64> = self
             .streams
             .iter()
-            .filter(|(id, s)| **id != CONTROL && s.send.wants_send())
+            .filter(|(id, s)| **id != CONTROL && s.send.wants_send_with(conn_avail))
             .map(|(id, _)| *id)
             .collect();
         let split = others
@@ -1107,14 +1627,23 @@ impl Session {
         for id in ids {
             loop {
                 let room = budget.saturating_sub(out.len());
+                let avail = if id == CONTROL {
+                    u64::MAX
+                } else {
+                    self.conn_send_max.saturating_sub(self.conn_sent)
+                };
                 let s = self.streams.get_mut(&id).unwrap();
                 let over = wire::stream_overhead(id, s.send.peer_max, room);
                 if room <= over {
                     return;
                 }
-                let Some((off, data, fin)) = s.send.next_frame(room - over) else {
+                let Some((off, data, fin, fresh)) = s.send.next_frame_with(room - over, avail)
+                else {
                     break;
                 };
+                if id != CONTROL {
+                    self.conn_sent += fresh as u64;
+                }
                 Frame::Stream {
                     id,
                     offset: off,
@@ -1136,14 +1665,22 @@ impl Session {
     }
 
     fn seal(&mut self, plain: &[u8], now: Instant) -> Option<Vec<u8>> {
-        let counter = self.keys.send.next_counter();
+        let mut prefixed;
+        let payload = if !self.send_base_acked {
+            prefixed = Vec::with_capacity(wire::pn_base_overhead(self.send_base) + plain.len());
+            Frame::PnBase(self.send_base).encode(&mut prefixed);
+            prefixed.extend_from_slice(plain);
+            &prefixed
+        } else {
+            plain
+        };
+        let counter = self.send_keys.next_counter();
         let header = wire::data_header(self.remote_index, counter);
-        let mut pkt = vec![0; DATA_HEADER + plain.len() + TAG];
+        let mut pkt = vec![0; DATA_HEADER + payload.len() + TAG];
         pkt[..DATA_HEADER].copy_from_slice(&header);
         let (c, n) = self
-            .keys
-            .send
-            .encrypt_next(&header, plain, &mut pkt[DATA_HEADER..])
+            .send_keys
+            .encrypt_next(&header, payload, &mut pkt[DATA_HEADER..])
             .ok()?;
         debug_assert_eq!(c, counter);
         pkt.truncate(DATA_HEADER + n);
@@ -1214,8 +1751,13 @@ impl Session {
             && s.send.reset.is_none()
             && !s.send.fin_acked
         {
+            let final_size = s.send.next_offset();
             s.send.do_reset(code);
-            self.queued.push_back(Queued::Reset { id, code });
+            self.queued.push_back(Queued::Reset {
+                id,
+                code,
+                final_size,
+            });
         }
     }
 
@@ -1224,12 +1766,16 @@ impl Session {
             return Read::Reset(u64::MAX);
         };
         let r = s.recv.read(buf);
-        if let Read::Data(_) = r {
+        if let Read::Data(n) = r {
             if id != CONTROL {
                 self.last_app = now;
             }
             if s.recv.window_update().is_some() {
                 self.queued.push_back(Queued::MaxStreamData(id));
+            }
+            if id != CONTROL {
+                self.conn_consumed += n as u64;
+                self.maybe_update_conn_window();
             }
         }
         r
@@ -1241,11 +1787,18 @@ impl Session {
 
     /// We read no more of `id`
     pub fn stop(&mut self, id: u64, code: u64) {
+        let mut delta = 0;
+        let mut stopped = false;
         if let Some(s) = self.streams.get_mut(&id)
             && !s.recv.done()
         {
-            s.recv.do_stop();
+            delta = s.recv.do_stop();
+            stopped = true;
             self.queued.push_back(Queued::Stop { id, code });
+        }
+        if stopped && id != CONTROL && delta > 0 {
+            self.conn_consumed += delta;
+            self.maybe_update_conn_window();
         }
     }
 
@@ -1272,7 +1825,13 @@ impl Session {
             .map(|(id, _)| *id)
             .collect();
         for id in done {
-            self.streams.remove(&id);
+            if let Some(s) = self.streams.remove(&id)
+                && s.recv.stopped
+                && !s.recv.has_final_size()
+                && self.stopped_streams.len() < MAX_PEER_STREAMS * 4
+            {
+                self.stopped_streams.insert(id, s.recv.highest());
+            }
         }
     }
 
@@ -1366,13 +1925,13 @@ mod tests {
 
     fn deliver(to: &mut Session, now: Instant, pkt: &[u8]) {
         if let Some(wire::Packet::Data {
+            receiver,
             counter,
             header,
             ciphertext,
-            ..
         }) = wire::parse_packet(pkt)
         {
-            to.handle(now, PathAddr::Relay, counter, header, ciphertext);
+            to.handle(now, PathAddr::Relay, receiver, counter, header, ciphertext);
         }
     }
 
@@ -1537,26 +2096,26 @@ mod tests {
         for _ in 0..10 {
             while let Some((to, p)) = a.poll_transmit(now) {
                 if let Some(wire::Packet::Data {
+                    receiver,
                     counter,
                     header,
                     ciphertext,
-                    ..
                 }) = wire::parse_packet(&p)
                 {
                     let from = if to == da { db } else { PathAddr::Relay };
-                    b.handle(now, from, counter, header, ciphertext);
+                    b.handle(now, from, receiver, counter, header, ciphertext);
                 }
             }
             while let Some((to, p)) = b.poll_transmit(now) {
                 if let Some(wire::Packet::Data {
+                    receiver,
                     counter,
                     header,
                     ciphertext,
-                    ..
                 }) = wire::parse_packet(&p)
                 {
                     let from = if to == db { da } else { PathAddr::Relay };
-                    a.handle(now, from, counter, header, ciphertext);
+                    a.handle(now, from, receiver, counter, header, ciphertext);
                 }
             }
             while let Some(e) = a.poll_event() {
@@ -1572,5 +2131,309 @@ mod tests {
         // no more answers: back to the relay once trust runs out
         a.tick(now + TRUST + Duration::from_millis(10));
         assert_eq!(a.path, PathAddr::Relay);
+    }
+
+    #[test]
+    fn pacing_spaces_burst() {
+        let (mut a, _, now) = pair(false);
+        let id = a.open_stream(now).unwrap();
+        // Queue enough data for 10 full packets (initial cwnd = 10)
+        a.write(id, &vec![0xab; 12_000], now).unwrap();
+
+        let mut sent_t0 = 0;
+        while a.poll_transmit(now).is_some() {
+            sent_t0 += 1;
+        }
+        // Only PACING_BURST_PACKETS (4) go out in the initial burst
+        assert_eq!(sent_t0, crate::recovery::PACING_BURST_PACKETS);
+
+        // Session exposes a pacing deadline in the near future
+        let next = a.timeout().expect("pacing deadline expected");
+        assert!(next > now && next < now + Duration::from_secs(1));
+
+        // Before deadline: nothing sends
+        assert!(a.poll_transmit(now + Duration::from_micros(1)).is_none());
+
+        // At deadline: one more packet sends
+        a.tick(next);
+        assert!(a.poll_transmit(next).is_some());
+    }
+
+    #[test]
+    fn connection_flow_control_multi_stream() {
+        let (mut a, mut b, now) = pair(false);
+        // Open 6 streams and write 1 MiB to each (6 MiB > CONN_WINDOW = 4 MiB)
+        let mut sids = Vec::new();
+        for _ in 0..6 {
+            let id = a.open_stream(now).unwrap();
+            assert_eq!(a.write(id, &vec![0x5a; WINDOW as usize], now).unwrap(), WINDOW as usize);
+            a.finish(id);
+            sids.push(id);
+        }
+        // Run WITHOUT reading on b until a stops making progress (hits CONN_WINDOW)
+        let mut net = Net { x: 7, drop: 0 };
+        let stop_at = now + Duration::from_secs(2);
+        let t1 = run(&mut a, &mut b, now, &mut net, |a, _, t| {
+            t >= stop_at && a.conn_sent == CONN_WINDOW
+        });
+        assert_eq!(a.conn_sent, CONN_WINDOW);
+        assert_eq!(b.conn_recv_highest, CONN_WINDOW);
+        assert!(!b.is_closed());
+
+        // Stream 0 (CONTROL) must remain completely unblocked even when CONN_WINDOW is full!
+        let ctrl_msg = b"urgent-crl-update";
+        a.write(CONTROL, ctrl_msg, t1).unwrap();
+        let mut got_ctrl = Vec::new();
+        let mut cbuf = [0u8; 64];
+        let t2 = run(&mut a, &mut b, t1, &mut net, |_, b, t| {
+            while let Read::Data(n) = b.read(CONTROL, &mut cbuf, t) {
+                got_ctrl.extend_from_slice(&cbuf[..n]);
+            }
+            got_ctrl == ctrl_msg
+        });
+        assert_eq!(got_ctrl, ctrl_msg);
+
+        // Now read all 6 streams on b: MaxData updates replenish the window and all 6 MiB arrive
+        let mut accepted = Vec::new();
+        let mut total_read = 0usize;
+        let mut done_streams = BTreeSet::new();
+        let mut buf = vec![0u8; 65536];
+        run(&mut a, &mut b, t2, &mut net, |a, b, t| {
+            while let Some(id) = b.accept_stream() {
+                accepted.push(id);
+            }
+            for &id in &accepted {
+                if done_streams.contains(&id) {
+                    continue;
+                }
+                loop {
+                    match b.read(id, &mut buf, t) {
+                        Read::Data(n) => total_read += n,
+                        Read::End => {
+                            done_streams.insert(id);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            done_streams.len() == 6 && sids.iter().all(|&id| a.send_done(id))
+        });
+        assert_eq!(total_read, 6 * WINDOW as usize);
+        assert!(a.conn_send_window() > CONN_WINDOW);
+    }
+
+    #[test]
+    fn connection_flow_control_reset_and_stop_no_leak() {
+        let (mut a, mut b, now) = pair(false);
+        let mut net = Net { x: 99, drop: 12 };
+        let chunk = vec![0x33u8; 256 * 1024]; // 256 KiB per stream
+        // 24 streams * 256 KiB = 6 MiB > CONN_WINDOW (4 MiB):
+        // alternating sender-reset and receiver-stop/release must leak 0 bytes of window
+        let mut t = now;
+        for round in 0..24u64 {
+            let id = a.open_stream(t).unwrap();
+            a.write(id, &chunk, t).unwrap();
+            let mut stopped = false;
+            let mut reset_sent = false;
+            let mut bid = None;
+            t = run(&mut a, &mut b, t, &mut net, |a, b, now| {
+                if bid.is_none() {
+                    bid = b.accept_stream();
+                }
+                if round % 2 == 0 {
+                    // Receiver stops & releases immediately after seeing the stream
+                    if let Some(id) = bid
+                        && !stopped
+                    {
+                        b.release(id);
+                        stopped = true;
+                    }
+                    a.stopped(id).is_some() && b.stopped_streams.is_empty()
+                } else {
+                    // Sender resets after some data is in flight
+                    if !reset_sent && a.streams[&id].send.next_offset() >= 64 * 1024 {
+                        a.reset(id, 42);
+                        reset_sent = true;
+                    }
+                    bid.is_some_and(|id| {
+                        let mut tmp = [0u8; 16];
+                        matches!(b.read(id, &mut tmp, now), Read::Reset(42))
+                    })
+                }
+            });
+            a.release(id);
+            if let Some(id) = bid {
+                b.release(id);
+            }
+        }
+        // Final stream must still transfer cleanly with full window available
+        let final_id = a.open_stream(t).unwrap();
+        let payload = vec![0x77u8; 512 * 1024];
+        a.write(final_id, &payload, t).unwrap();
+        a.finish(final_id);
+        let mut bid = None;
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        run(&mut a, &mut b, t, &mut net, |a, b, now| {
+            if bid.is_none() {
+                bid = b.accept_stream();
+            }
+            if let Some(id) = bid {
+                loop {
+                    match b.read(id, &mut buf, now) {
+                        Read::Data(n) => got.extend_from_slice(&buf[..n]),
+                        Read::End => return a.send_done(final_id),
+                        _ => break,
+                    }
+                }
+            }
+            false
+        });
+        assert_eq!(got, payload);
+        assert!(b.conn_recv_highest <= b.conn_recv_max);
+    }
+
+    #[test]
+    fn connection_flow_control_violation_closes() {
+        let (mut a, mut b, now) = pair(false);
+        // Artificially raise sender's view of peer connection window so it sends > CONN_WINDOW
+        a.conn_send_max = CONN_WINDOW * 2;
+        for _ in 0..5 {
+            let id = a.open_stream(now).unwrap();
+            a.write(id, &vec![1u8; WINDOW as usize], now).unwrap();
+        }
+        let mut net = Net { x: 1, drop: 0 };
+        run(&mut a, &mut b, now, &mut net, |_, b, _| b.is_closed());
+        assert_eq!(b.closed_reason(), Some("connection flow control"));
+    }
+
+    #[test]
+    fn seamless_rekey_under_loss_and_reordering() {
+        let ia = Identity::generate(Suite::Pq768, crate::random::os());
+        let ib = Identity::generate(Suite::Pq768, crate::random::os());
+        let c = AdminKey::generate(Suite::Pq768, crate::random::os()).collective();
+        let p0 = noise::prologue(Kind::Peer, Suite::Pq768, &c);
+        let (m1, mut init) = PeerInitiator::start(&ia, &ib.public, &p0, crate::random::os()).unwrap();
+        let (_, m2, kb) = noise::peer_respond(&ib, &p0, &m1, crate::random::os()).unwrap();
+        let ka = init.finish(&m2).unwrap();
+        let now = Instant::now();
+        let mut a = Session::new(
+            ib.id,
+            true,
+            10,
+            20,
+            ka,
+            PathAddr::Relay,
+            wire::MAX_PACKET,
+            false,
+            now,
+            Random::new(crate::random::os()),
+        );
+        let mut b = Session::new(
+            ia.id,
+            false,
+            20,
+            10,
+            kb,
+            PathAddr::Relay,
+            wire::MAX_PACKET,
+            false,
+            now,
+            Random::new(crate::random::os()),
+        );
+
+        let size = 6 << 20; // 6 MiB (> CONN_WINDOW, exercises MaxData + pacing + 3 rekeys!)
+        let data: Vec<u8> = (0..size).map(|i| (i * 13 + i / 257) as u8).collect();
+        let id = a.open_stream(now).unwrap();
+        let mut sent = 0;
+        let mut got = Vec::new();
+        let mut bid = None;
+        let mut buf = vec![0u8; 65536];
+        let mut net = Net { x: 12345, drop: 10 };
+        let mut rekeys_done = 0u64;
+        let mut next_idx = 100u32;
+
+        let t_end = run(&mut a, &mut b, now, &mut net, |a, b, t| {
+            // Trigger 3 seamless ephemeral re-handshakes mid-transfer (at 1M, 3M, 5M)
+            let target_rekeys = if got.len() >= 5 << 20 {
+                3
+            } else if got.len() >= 3 << 20 {
+                2
+            } else if got.len() >= 1 << 20 {
+                1
+            } else {
+                0
+            };
+            if rekeys_done < target_rekeys
+                && a.key_epoch() == rekeys_done
+                && b.key_epoch() == rekeys_done
+                && a.can_rekey()
+                && b.can_rekey()
+            {
+                let epoch = rekeys_done + 1;
+                let rp = noise::rekey_prologue(
+                    Kind::Peer,
+                    Suite::Pq768,
+                    &c,
+                    a.rekey_hash(),
+                    epoch,
+                );
+                assert_eq!(a.rekey_hash(), b.rekey_hash());
+                let (rm1, mut ri) =
+                    PeerInitiator::start(&ia, &ib.public, &rp, crate::random::os()).unwrap();
+                let (who, rm2, rkb) =
+                    noise::peer_respond(&ib, &rp, &rm1, crate::random::os()).unwrap();
+                assert_eq!(who, ia.public);
+                let rka = ri.finish(&rm2).unwrap();
+                let la = next_idx;
+                let lb = next_idx + 1;
+                next_idx += 2;
+                b.stage_rekey(epoch, lb, la, rkb, t);
+                a.activate_rekey(epoch, la, lb, rka, t);
+                rekeys_done = epoch;
+            }
+            if sent < data.len() {
+                sent += a.write(id, &data[sent..], t).unwrap();
+                if sent == data.len() {
+                    a.finish(id);
+                }
+            }
+            if bid.is_none() {
+                bid = b.accept_stream();
+            }
+            if let Some(bid) = bid {
+                loop {
+                    match b.read(bid, &mut buf, t) {
+                        Read::Data(n) => got.extend_from_slice(&buf[..n]),
+                        Read::End => return a.unacked(id) == 0 && b.key_epoch() == 3,
+                        _ => break,
+                    }
+                }
+            }
+            false
+        });
+        assert_eq!(a.key_epoch(), 3);
+        assert_eq!(b.key_epoch(), 3);
+        assert_eq!(got.len(), data.len());
+        assert!(got == data);
+
+        // Advance past KEY_GRACE (keeping session alive) and verify old keys retire
+        let mut t = t_end;
+        for _ in 0..4 {
+            t += Duration::from_secs(9);
+            a.tick(t);
+            b.tick(t);
+            while let Some((_, p)) = a.poll_transmit(t) {
+                deliver(&mut b, t, &p);
+            }
+            while let Some((_, p)) = b.poll_transmit(t) {
+                deliver(&mut a, t, &p);
+            }
+        }
+        assert!(!a.take_retired_indices().is_empty());
+        assert!(!b.take_retired_indices().is_empty());
+        assert_eq!(a.local_indices().len(), 1);
+        assert_eq!(b.local_indices().len(), 1);
     }
 }

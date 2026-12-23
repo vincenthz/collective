@@ -336,14 +336,16 @@ varints (1, 2, 4 or 8 bytes, the top two bits giving the length).
 | 3 | stream | `id`, `offset`, `len`, data |
 | 4 | stream_fin | the same, and the stream ends after it |
 | 5 | max_stream_data | `id`, `max`: the peer may send up to `max` bytes on `id` |
-| 6 | reset_stream | `id`, `code`: the sender abandons the stream |
+| 6 | reset_stream | `id`, `code`, `final_size`: the sender abandons the stream at `final_size` bytes |
 | 7 | stop_sending | `id`, `code`: the receiver doesn't want more |
 | 8 | datagram | `len`, data: unreliable, not retransmitted |
 | 9 | path_challenge | `data [8]` |
 | 10 | path_response | `data [8]`, the address the challenge came from (family 0 when not UDP) |
 | 11 | close | `code`, `len`, reason |
+| 12 | max_data | `max`: the peer may send up to `max` total bytes across application streams |
+| 13 | pn_base | `base`: packet-number base for the current key epoch (sent until first ack in epoch) |
 
-Every frame but `ack`, `padding` and `close` asks for an ack.
+Every frame but `ack`, `padding`, `close`, `path_challenge`, `path_response` and `pn_base` asks for an ack.
 
 ### Reliability, flow and congestion control
 
@@ -359,10 +361,47 @@ QUIC's (RFC 9002) in small:
 - NewReno: 10 packets to start, halved on loss once per round, 2 at
   least. Datagrams count against the window and are dropped, not queued,
   when it is full.
-- Each stream may receive 1 MiB beyond what its reader consumed; more is
-  granted with `max_stream_data` as the reader consumes.
-- When the session moves to another path, the RTT and the window start
-  again.
+- **Pacing**: a token-bucket pacer (RFC 9002 §7.7) allows bursts up to
+  4 packets, then spaces further congestion-controlled packets at
+  `1.25 · cwnd / srtt`. Pure ACKs, probes, path checks and closes bypass
+  pacing.
+- **Per-stream flow control**: each stream may receive 1 MiB beyond what
+  its reader consumed; more is granted with `max_stream_data` as the
+  reader consumes.
+- **Connection-level flow control**: all application streams combined may
+  receive at most 4 MiB beyond what has been consumed (or discarded via
+  `reset_stream` / `stop_sending`); more is granted with `max_data`.
+  Stream 0 (the control stream) is exempt so application backpressure can
+  never stall control traffic or re-handshakes.
+- When the session moves to another path, the RTT, the congestion window
+  and the pacer reset.
+
+### Ephemeral re-handshakes
+
+To provide post-compromise security and periodic fresh ephemeral keys
+without interrupting open streams, the initiator of an established session
+(the client for peer sessions, the member for relay sessions) starts an
+in-session `IK`/`pqIK` re-handshake every 1 hour (or every 2^24 packets sent
+in one epoch) over the control stream:
+
+- Prologue: `"collective rekey 1" || kind (1=peer, 2=relay) || suite || collective || prev_rekey_hash || epoch (u64 BE)`.
+- Initiator sends `rekey_init {epoch, index, msg}` (msg1) with a fresh
+  local session index `index`.
+- Responder verifies the peer's static key and `epoch == current + 1`,
+  allocates a fresh local session index, stages the new receive/send keys
+  without switching sending yet, and answers `rekey_resp {epoch, index, msg}`
+  (msg2) under the current keys.
+- Initiator finishes `IK`/`pqIK`, activates the new keys immediately (keeping
+  the previous receive keys for a 30s grace window so in-flight packets still
+  decrypt), and sends a confirming packet under the new keys.
+- On the first valid packet decrypted under the staged keys, the responder
+  promotes them to active and moves its previous receive keys to the 30s
+  grace window.
+- Because each new Noise transport starts its AEAD `counter` at 0, packets
+  in the new epoch carry `pn_base {base}` until the peer acknowledges a
+  packet from the new epoch, keeping reliability packet numbers (`base + counter`)
+  continuous across key transitions. Previous-epoch keys are dropped and
+  zeroized when the 30s grace window expires.
 
 ### Streams
 
@@ -443,6 +482,9 @@ After `hello`, either side may send:
   side's `admins`, in order, from the side that has them.
 - `{"t":"need_admins","since":1}`: asks a peer with a newer admin chain
   for lists after `since`.
+- `{"t":"rekey_init","epoch":1,"index":...,"msg":<bin>}` /
+  `{"t":"rekey_resp","epoch":1,"index":...,"msg":<bin>}`: in-session
+  ephemeral `IK`/`pqIK` re-handshake messages.
 
 Streams are opened by the client only; one a service opens is stopped.
 Both sides periodically re-check peer certificates against expiry,
@@ -555,6 +597,7 @@ Member to relay:
 | `directory {cert?, founder?, cursor}` | `directory {members, more, next_cursor}`: paginated service entries `{cert, online, endpoints}` |
 | `join {token, name}` | `join_pending {}`, or `welcome {cert, founder, admins}` once approved |
 | `admin {op, signer, founder?, sig}` | `admin_ok {...}` |
+| `rekey_init {epoch, index, msg}` | `rekey_resp {epoch, index, msg}` |
 
 and any request may get `error {message}` instead.
 
@@ -618,7 +661,4 @@ are dropped: the reliability between the two makes up for it.
 
 - Several relays (the directory entry and the endpoint kinds leave room
   for a `home relay`; a member would reach a peer at the peer's relay).
-- Re-handshakes on a timer (the keys ratchet, but the handshake's
-  ephemeral keys stay for the life of a session).
-- Connection-level flow control (only streams have windows), pacing.
 - Hard NAT tricks (birthday probing of port ranges).

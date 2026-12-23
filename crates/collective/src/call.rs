@@ -199,7 +199,7 @@ impl RelayCall {
                 let Some(s) = &mut self.session else {
                     return;
                 };
-                s.handle(now, self.path, counter, header, ciphertext);
+                s.handle(now, self.path, receiver, counter, header, ciphertext);
                 self.flush_control(now);
                 self.read(now);
             }

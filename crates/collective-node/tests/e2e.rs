@@ -611,6 +611,106 @@ fn paginated_directory_and_state() {
     drop(relay);
 }
 
+#[test]
+fn live_ephemeral_rekey_and_conn_flow_control() {
+    let port = pick_port();
+    let rkeys = RelayKeys::generate(random());
+    let suite = Suite::Pq768;
+    let raddr = relay_addr_for(&rkeys, suite, port);
+    let admin = founder(&raddr, Suite::Classic25519, suite);
+    let relay = Relay::start(collective_relay::Config {
+        keys: rkeys,
+        collectives: vec![admin.collective],
+        listen: vec![format!("127.0.0.1:{port}").parse().unwrap()],
+        state: None,
+        log: Some(log("relay-rekey")),
+    })
+    .unwrap();
+
+    let svc_member = join(&admin, Role::Service, "svc");
+    let cli_member = join(&admin, Role::Client, "cli");
+
+    let mut svc_cfg = config(&svc_member, "svc-rekey", false);
+    svc_cfg.rekey_after = Some(Duration::from_millis(600));
+    let mut cli_cfg = config(&cli_member, "cli-rekey", false);
+    cli_cfg.rekey_after = Some(Duration::from_millis(600));
+
+    let rekey_logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let rl = rekey_logs.clone();
+    cli_cfg.log = Some(Arc::new(move |m: &str| {
+        if m.contains("rekeyed") {
+            rl.lock().unwrap().push(m.to_string());
+        }
+    }));
+
+    let svc = Node::start(svc_cfg).unwrap();
+    let cli = Node::start(cli_cfg).unwrap();
+
+    let echo = thread::spawn(move || {
+        let mut inc = svc.accept().unwrap();
+        let mut buf = [0u8; 32768];
+        let mut total = 0usize;
+        loop {
+            let n = inc.stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            inc.stream.write_all(&buf[..n]).unwrap();
+            total += n;
+        }
+        inc.stream.close(Duration::from_secs(10)).unwrap();
+        total
+    });
+
+    // Wait for registration and directory sync
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if cli.status().unwrap().relay {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Stream 5 MiB (> 4 MiB CONN_WINDOW) across multiple live ephemeral re-handshakes
+    // on both the relay session and the peer session
+    let stream = cli.connect("svc", "echo").unwrap();
+    let payload: Vec<u8> = (0..(5 << 20)).map(|i| (i * 31 + i / 251) as u8).collect();
+    let payload_send = payload.clone();
+    let s_ref = Arc::new(stream);
+    let s_write = s_ref.clone();
+    let writer = thread::spawn(move || {
+        let chunk = 128 * 1024;
+        for part in payload_send.chunks(chunk) {
+            (&*s_write).write_all(part).unwrap();
+            // Spread writes across ~1.5s so multiple 600ms re-handshakes fire mid-stream
+            thread::sleep(Duration::from_millis(35));
+        }
+        s_write.finish();
+    });
+
+    let mut back = Vec::with_capacity(payload.len());
+    (&*s_ref).read_to_end(&mut back).unwrap();
+    writer.join().unwrap();
+    assert_eq!(back.len(), payload.len());
+    assert!(back == payload);
+
+    let logs = rekey_logs.lock().unwrap().clone();
+    assert!(
+        logs.iter().any(|l| l.contains("rekeyed relay")),
+        "expected relay session rekey, got {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|l| l.contains("rekeyed svc")),
+        "expected peer session rekey, got {logs:?}"
+    );
+
+    drop(s_ref);
+    drop(cli);
+    let echoed = echo.join().unwrap();
+    assert_eq!(echoed, payload.len());
+    drop(relay);
+}
+
 /// Whether the relay answers an init for `collective` on `suite`
 /// (handling stateless anti-amplification cookies for fragmented PQ inits)
 fn answers(relay: &RelayAddr, collective: &CollectiveId, suite: Suite) -> bool {

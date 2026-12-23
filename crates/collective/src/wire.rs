@@ -527,6 +527,8 @@ pub const F_DATAGRAM: u8 = 8;
 pub const F_PATH_CHALLENGE: u8 = 9;
 pub const F_PATH_RESPONSE: u8 = 10;
 pub const F_CLOSE: u8 = 11;
+pub const F_MAX_DATA: u8 = 12;
+pub const F_PN_BASE: u8 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ack {
@@ -550,9 +552,11 @@ pub enum Frame<'a> {
         id: u64,
         max: u64,
     },
+    MaxData(u64),
     ResetStream {
         id: u64,
         code: u64,
+        final_size: u64,
     },
     StopSending {
         id: u64,
@@ -568,6 +572,8 @@ pub enum Frame<'a> {
         code: u64,
         reason: &'a str,
     },
+    /// Packet-number base for the current key generation (sent until first ack in epoch)
+    PnBase(u64),
 }
 
 impl Frame<'_> {
@@ -580,6 +586,7 @@ impl Frame<'_> {
                 | Frame::Close { .. }
                 | Frame::PathChallenge(_)
                 | Frame::PathResponse { .. }
+                | Frame::PnBase(_)
         )
     }
 
@@ -618,10 +625,19 @@ impl Frame<'_> {
                 put_varint(out, *id);
                 put_varint(out, *max);
             }
-            Frame::ResetStream { id, code } => {
+            Frame::MaxData(max) => {
+                out.push(F_MAX_DATA);
+                put_varint(out, *max);
+            }
+            Frame::ResetStream {
+                id,
+                code,
+                final_size,
+            } => {
                 out.push(F_RESET_STREAM);
                 put_varint(out, *id);
                 put_varint(out, *code);
+                put_varint(out, *final_size);
             }
             Frame::StopSending { id, code } => {
                 out.push(F_STOP_SENDING);
@@ -648,6 +664,10 @@ impl Frame<'_> {
                 put_varint(out, reason.len() as u64);
                 out.extend_from_slice(reason.as_bytes());
             }
+            Frame::PnBase(base) => {
+                out.push(F_PN_BASE);
+                put_varint(out, *base);
+            }
         }
     }
 }
@@ -659,6 +679,10 @@ pub fn stream_overhead(id: u64, offset: u64, len: usize) -> usize {
 
 pub fn datagram_overhead(len: usize) -> usize {
     1 + varint_len(len as u64)
+}
+
+pub fn pn_base_overhead(base: u64) -> usize {
+    1 + varint_len(base)
 }
 
 pub fn parse_frames(b: &[u8]) -> R<Vec<Frame<'_>>> {
@@ -707,9 +731,11 @@ pub fn parse_frames(b: &[u8]) -> R<Vec<Frame<'_>>> {
                 id: r.varint()?,
                 max: r.varint()?,
             },
+            F_MAX_DATA => Frame::MaxData(r.varint()?),
             F_RESET_STREAM => Frame::ResetStream {
                 id: r.varint()?,
                 code: r.varint()?,
+                final_size: r.varint()?,
             },
             F_STOP_SENDING => Frame::StopSending {
                 id: r.varint()?,
@@ -730,6 +756,7 @@ pub fn parse_frames(b: &[u8]) -> R<Vec<Frame<'_>>> {
                 let reason = std::str::from_utf8(r.bytes(len)?).map_err(|_| Short)?;
                 Frame::Close { code, reason }
             }
+            F_PN_BASE => Frame::PnBase(r.varint()?),
             _ => return Err(Short),
         };
         frames.push(f);
@@ -831,7 +858,12 @@ mod tests {
                 id: 3,
                 max: 1 << 30,
             },
-            Frame::ResetStream { id: 5, code: 1 },
+            Frame::MaxData(4 << 20),
+            Frame::ResetStream {
+                id: 5,
+                code: 1,
+                final_size: 42,
+            },
             Frame::StopSending { id: 6, code: 2 },
             Frame::Datagram(b"dgram"),
             Frame::PathChallenge([1; 8]),
@@ -839,6 +871,7 @@ mod tests {
                 data: [2; 8],
                 addr: Some("[::1]:9".parse().unwrap()),
             },
+            Frame::PnBase(12345),
             Frame::Close {
                 code: 3,
                 reason: "bye",

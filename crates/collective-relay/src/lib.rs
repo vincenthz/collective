@@ -786,6 +786,7 @@ impl Group {
                     Err(_) => cx.error(index, Some(id), "unknown operation"),
                 }
             }
+            ToRelay::RekeyInit { .. } => {}
             ToRelay::Unknown { .. } => {
                 if id.is_some() {
                     cx.error(index, id, "unknown request");
@@ -1198,6 +1199,8 @@ struct Server {
     next_token: usize,
     pending_hs: HashMap<u32, PendingHandshake>,
     conns: HashMap<u32, Conn>,
+    /// wire `receiver` index -> permanent conn id in `conns`
+    index_to_conn: HashMap<u32, u32>,
     seen_inits: HashMap<[u8; 32], Instant>,
     reassembler: Reassembler,
     cookies: CookieSecret,
@@ -1240,6 +1243,7 @@ impl Server {
             next_token: FIRST_CONN,
             pending_hs: HashMap::new(),
             conns: HashMap::new(),
+            index_to_conn: HashMap::new(),
             seen_inits: HashMap::new(),
             reassembler: Reassembler::new(),
             cookies,
@@ -1266,6 +1270,7 @@ impl Server {
             let idx = self.rng.u32();
             if idx != 0
                 && !self.conns.contains_key(&idx)
+                && !self.index_to_conn.contains_key(&idx)
                 && !self.pending_hs.contains_key(&idx)
             {
                 return idx;
@@ -1532,9 +1537,15 @@ impl Server {
                 header,
                 ciphertext,
             }) => {
-                if let Some(c) = self.conns.get_mut(&receiver) {
-                    c.session.handle(now, from, counter, header, ciphertext);
-                    self.after(now, receiver);
+                let conn_id = self
+                    .index_to_conn
+                    .get(&receiver)
+                    .copied()
+                    .unwrap_or(receiver);
+                if let Some(c) = self.conns.get_mut(&conn_id) {
+                    c.session
+                        .handle(now, from, receiver, counter, header, ciphertext);
+                    self.after(now, conn_id);
                 }
             }
             Some(Packet::Probe { nonce }) => {
@@ -1689,6 +1700,7 @@ impl Server {
             now,
             self.rng.fork(),
         );
+        self.index_to_conn.insert(receiver, receiver);
         self.conns.insert(
             receiver,
             Conn {
@@ -1704,10 +1716,70 @@ impl Server {
         );
     }
 
+    fn on_rekey_init(
+        &mut self,
+        now: Instant,
+        conn_id: u32,
+        epoch: u64,
+        remote_index: u32,
+        msg: &[u8],
+    ) {
+        if remote_index == 0 {
+            return;
+        }
+        let Some((group, peer_key, prev_hash)) = self.conns.get(&conn_id).and_then(|c| {
+            if !c.authed
+                || c.session.initiator
+                || epoch != c.session.key_epoch() + 1
+                || !c.session.can_rekey()
+            {
+                return None;
+            }
+            Some((c.group, c.peer_key.clone(), c.session.rekey_hash().to_vec()))
+        }) else {
+            return;
+        };
+        let suite = peer_key.suite();
+        let Some(me) = self.keys.for_suite(suite).cloned() else {
+            return;
+        };
+        let prologue = noise::rekey_prologue(Kind::Relay, suite, &group, &prev_hash, epoch);
+        let Some((claimed_pk, msg2, keys)) =
+            noise::peer_respond(&me, &prologue, msg, self.rng.bytes())
+        else {
+            return;
+        };
+        if claimed_pk != peer_key {
+            return;
+        }
+        let new_local = self.alloc_index();
+        self.index_to_conn.insert(new_local, conn_id);
+        if let Some(c) = self.conns.get_mut(&conn_id) {
+            c.session
+                .stage_rekey(epoch, new_local, remote_index, keys, now);
+            for r in c.session.take_retired_indices() {
+                self.index_to_conn.remove(&r);
+            }
+        }
+        let mut cx = Ctx {
+            conns: &mut self.conns,
+            log: &self.log,
+        };
+        cx.send(
+            conn_id,
+            &FromRelay::RekeyResp {
+                epoch,
+                index: new_local,
+                msg: msg2,
+            },
+        );
+    }
+
     fn after(&mut self, now: Instant, index: u32) {
         let Some(c) = self.conns.get_mut(&index) else {
             return;
         };
+        let retired = c.session.take_retired_indices();
         if !c.ctrl_out.flush(&mut c.session, now) {
             c.session.close("control stream closed");
         }
@@ -1730,6 +1802,9 @@ impl Server {
         let peer_key = c.peer_key.clone();
         let member = c.member;
         let group_id = c.group;
+        for r in retired {
+            self.index_to_conn.remove(&r);
+        }
         for e in events {
             match e {
                 Event::Datagram(d) => {
@@ -1769,6 +1844,13 @@ impl Server {
         }
         while let Some(c) = self.conns.get_mut(&index) {
             match c.decoder.pop::<ToRelay>() {
+                Ok(Some(ToRelay::RekeyInit {
+                    epoch,
+                    index: remote_index,
+                    msg,
+                })) => {
+                    self.on_rekey_init(now, index, epoch, remote_index, &msg);
+                }
                 Ok(Some(m)) => {
                     let mut cx = Ctx {
                         conns: &mut self.conns,
@@ -1799,6 +1881,10 @@ impl Server {
         let Some(c) = self.conns.remove(&index) else {
             return;
         };
+        self.index_to_conn.remove(&index);
+        for idx in c.session.local_indices() {
+            self.index_to_conn.remove(&idx);
+        }
         if let Some(k) = c.member
             && let Some(g) = self.groups.get_mut(&c.group)
         {

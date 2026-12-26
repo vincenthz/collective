@@ -773,14 +773,19 @@ impl FromStr for Invite {
 }
 
 /// What makes an identity a member: its collective, the founder's signing key,
-/// the relay, its certificate, and the admin chain as it was given (more of it
-/// comes from the relay).
+/// its relay(s), its certificate, and the admin chain as it was given (more of
+/// it comes from the relay).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Membership {
     pub collective: CollectiveId,
     /// the founder's signing public key (matches `collective`)
     pub founder: AdminPublicKey,
+    /// primary / bootstrap relay
     pub relay: RelayAddr,
+    /// additional relays serving this collective (for lowest-RTT home relay
+    /// selection, failover, and multi-IP NAT classification)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayAddr>,
     /// base64 of the certificate
     pub cert: String,
     /// base64 of the admin lists after the founder's
@@ -798,9 +803,36 @@ impl Membership {
             collective: cert.collective,
             founder,
             relay,
+            relays: Vec::new(),
             cert: cert.to_base64(),
             admins: trust.chain_base64(),
         }
+    }
+
+    /// Membership configured with multiple relays (the first is the primary).
+    pub fn with_relays(cert: &Cert, relays: Vec<RelayAddr>, trust: &Trust) -> Result<Membership> {
+        let mut iter = relays.into_iter();
+        let first = iter
+            .next()
+            .ok_or_else(|| Error::Config("at least one relay is required".into()))?;
+        let mut m = Membership::new(cert, first, trust);
+        for r in iter {
+            if r.key != m.relay.key && !m.relays.iter().any(|x| x.key == r.key) {
+                m.relays.push(r);
+            }
+        }
+        Ok(m)
+    }
+
+    /// All configured relays, deduplicated by key, primary first.
+    pub fn all_relays(&self) -> Vec<RelayAddr> {
+        let mut out = vec![self.relay.clone()];
+        for r in &self.relays {
+            if !out.iter().any(|x| x.key == r.key) {
+                out.push(r.clone());
+            }
+        }
+        out
     }
 
     pub fn cert(&self) -> Result<Cert> {

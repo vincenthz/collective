@@ -186,27 +186,50 @@ impl Admin {
     }
 }
 
-/// The services, as the relay's directory has them (paginated and verified)
+/// The services, as the relay's directory has them (paginated and verified).
+/// Tries every relay in `membership.all_relays()` until one responds.
 pub fn services(me: &Identity, membership: &Membership) -> Result<Vec<(Cert, Member)>> {
-    let mut c = RelayClient::connect(me, &membership.relay, &membership.collective)?;
-    let cert = membership.cert()?;
-    let mut pages = Vec::new();
-    let mut cursor = 0;
-    loop {
-        let reply = c.request(|id| ops::directory(id, &cert, Some(&membership.founder), cursor))?;
-        let (more, next) = match &reply {
-            FromRelay::Directory {
-                more, next_cursor, ..
-            } => (*more, *next_cursor),
-            _ => (false, 0),
+    let mut last_err = Error::Unreachable("no relay configured".into());
+    for relay in membership.all_relays() {
+        let mut c = match RelayClient::connect(me, &relay, &membership.collective) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
         };
-        pages.push(reply);
-        if !more {
-            break;
+        let cert = membership.cert()?;
+        let mut pages = Vec::new();
+        let mut cursor = 0;
+        let mut ok = true;
+        loop {
+            let reply = match c.request(|id| {
+                ops::directory(id, &cert, Some(&membership.founder), cursor)
+            }) {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = e;
+                    ok = false;
+                    break;
+                }
+            };
+            let (more, next) = match &reply {
+                FromRelay::Directory {
+                    more, next_cursor, ..
+                } => (*more, *next_cursor),
+                _ => (false, 0),
+            };
+            pages.push(reply);
+            if !more {
+                break;
+            }
+            cursor = next;
         }
-        cursor = next;
+        if ok {
+            return ops::services_pages(membership, pages, now_ms());
+        }
     }
-    ops::services_pages(membership, pages, now_ms())
+    Err(last_err)
 }
 
 /// `me` asks to join with `invite`, as `name`; `waiting` is called once

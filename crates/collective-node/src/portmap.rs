@@ -159,24 +159,117 @@ pub fn local_addr_to(gw: Ipv4Addr) -> Option<Ipv4Addr> {
     }
 }
 
+/// The IPv6 default gateway, if any (for IPv6 PCP firewall pinholes).
+pub fn default_gateway_v6() -> Option<Ipv6Addr> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/net/ipv6_route").ok()?;
+        parse_proc_net_ipv6_route(&text)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let out = std::process::Command::new("/sbin/route")
+            .args(["-n", "get", "-inet6", "default"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        parse_route_get_v6(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(windows)]
+    {
+        None
+    }
+}
+
+/// Parses default IPv6 route from `/proc/net/ipv6_route`
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_proc_net_ipv6_route(text: &str) -> Option<Ipv6Addr> {
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 9 || f[0] != "00000000000000000000000000000000" || f[1] != "00" {
+            continue;
+        }
+        let flags = u32::from_str_radix(f[8], 16).ok()?;
+        if flags & 2 == 0 {
+            continue;
+        }
+        if f[4].len() != 32 {
+            continue;
+        }
+        let mut bytes = [0u8; 16];
+        for i in 0..16 {
+            bytes[i] = u8::from_str_radix(&f[4][i * 2..i * 2 + 2], 16).ok()?;
+        }
+        let gw = Ipv6Addr::from(bytes);
+        if !gw.is_unspecified() {
+            return Some(gw);
+        }
+    }
+    None
+}
+
+/// Parses `gateway:` from macOS/BSD `route -n get -inet6 default`
+#[cfg(any(not(any(target_os = "linux", windows)), test))]
+pub fn parse_route_get_v6(text: &str) -> Option<Ipv6Addr> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("gateway:"))
+        .find_map(|g| {
+            let g = g.trim();
+            let ip_part = g.split('%').next().unwrap_or(g);
+            ip_part.parse().ok()
+        })
+}
+
+/// Global local IPv6 address used toward external destinations
+pub fn local_addr_v6() -> Option<Ipv6Addr> {
+    crate::netif::endpoint_addrs().into_iter().find_map(|ip| match ip {
+        IpAddr::V6(v6) if crate::netif::is_public_ip(IpAddr::V6(v6)) => Some(v6),
+        _ => None,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // One attempt, and undoing it
 
-/// One attempt: PCP, then (on an unsupported version or no answer)
-/// NAT-PMP, then UPnP IGD. Returns the first that works.
+/// One attempt: probes PCP/NAT-PMP and UPnP IGD concurrently on the IPv4
+/// default gateway, preferring PCP -> NAT-PMP -> UPnP, and rejects private or
+/// CGNAT external IPs (double NAT).
 pub fn map_once(internal_port: u16, lifetime: Duration) -> Option<Mapping> {
     let gw = default_gateway()?;
     let local = local_addr_to(gw)?;
-    map_via(
+    let m = map_via(
         SocketAddr::new(gw.into(), PCP_PORT),
         local,
         internal_port,
         lifetime,
         true,
-    )
+    )?;
+    // Reject RFC 1918 / CGNAT external IPs returned behind double NAT
+    crate::netif::is_public_ip(m.external.ip()).then_some(m)
 }
 
-/// [`map_once`] at a given PCP/NAT-PMP server, UPnP optional (tests)
+/// Best-effort IPv6 PCP firewall pinhole on the IPv6 default gateway (if any).
+pub fn map_once_v6(internal_port: u16, lifetime: Duration) -> Option<Mapping> {
+    let gw = default_gateway_v6()?;
+    // Link-local gateways need a scope id which SocketAddr::V6 requires; only
+    // attempt PCP over routable/ULA IPv6 gateways directly.
+    if (gw.segments()[0] & 0xffc0) == 0xfe80 {
+        return None;
+    }
+    let local = local_addr_v6()?;
+    let m = pcp_map_v6(
+        SocketAddr::new(gw.into(), PCP_PORT),
+        local,
+        internal_port,
+        lifetime,
+    )
+    .ok()?;
+    crate::netif::is_public_ip(m.external.ip()).then_some(m)
+}
+
+/// [`map_once`] at a given PCP/NAT-PMP server, UPnP optional (tests).
+/// Probes PCP/NAT-PMP and UPnP concurrently so worst-case latency is bounded
+/// by `max(PCP+NAT-PMP, UPnP)` rather than their sum.
 fn map_via(
     gw: SocketAddr,
     local: Ipv4Addr,
@@ -184,30 +277,40 @@ fn map_via(
     lifetime: Duration,
     upnp: bool,
 ) -> Option<Mapping> {
-    match pcp_map(gw, local, internal_port, lifetime) {
-        Ok(m) => return Some(m),
-        Err(Failure::NoAnswer | Failure::Unsupported) => {
-            if let Ok(m) = natpmp_map(gw, internal_port, lifetime) {
-                return Some(m);
-            }
-        }
-        // a PCP server that refuses: no NAT-PMP there either
-        Err(Failure::Refused(_)) => {}
-    }
     let IpAddr::V4(gw_ip) = gw.ip() else {
         return None;
     };
-    if upnp {
-        upnp_map(
-            gw_ip,
-            local,
-            internal_port,
-            lifetime,
-            Instant::now() + UPNP_BUDGET,
-        )
-    } else {
-        None
+    if !upnp {
+        return match pcp_map(gw, local, internal_port, lifetime) {
+            Ok(m) => Some(m),
+            Err(Failure::NoAnswer | Failure::Unsupported) => {
+                natpmp_map(gw, internal_port, lifetime).ok()
+            }
+            Err(Failure::Refused(_)) => None,
+        };
     }
+    thread::scope(|s| {
+        let upnp_h = s.spawn(move || {
+            upnp_map(
+                gw_ip,
+                local,
+                internal_port,
+                lifetime,
+                Instant::now() + UPNP_BUDGET,
+            )
+        });
+        let pcp_res = match pcp_map(gw, local, internal_port, lifetime) {
+            Ok(m) => Some(m),
+            Err(Failure::NoAnswer | Failure::Unsupported) => {
+                natpmp_map(gw, internal_port, lifetime).ok()
+            }
+            Err(Failure::Refused(_)) => None,
+        };
+        if let Some(m) = pcp_res {
+            return Some(m);
+        }
+        upnp_h.join().ok().flatten()
+    })
 }
 
 /// Best effort: delete the mapping (PCP/NAT-PMP lifetime 0, UPnP
@@ -235,21 +338,48 @@ pub fn unmap(m: &Mapping, internal_port: u16) {
 // ---------------------------------------------------------------------------
 // The background thread
 
+/// Best effort: delete an IPv6 PCP pinhole
+pub fn unmap_v6(internal_port: u16) {
+    let Some(gw) = default_gateway_v6() else {
+        return;
+    };
+    if (gw.segments()[0] & 0xffc0) == 0xfe80 {
+        return;
+    }
+    if let Some(local) = local_addr_v6() {
+        let _ = pcp_map_v6(
+            SocketAddr::new(gw.into(), PCP_PORT),
+            local,
+            internal_port,
+            Duration::ZERO,
+        );
+    }
+}
+
+enum MapperCmd {
+    Refresh,
+    Stop,
+}
+
 /// A background thread keeping a mapping: it maps at once, renews after
-/// half the lifetime, tries again every 5 min after a failure, and says when
-/// the external address changes (`Some`) or the mapping is lost (`None`).
-/// Stopping it (or dropping it) unmaps.
+/// half the lifetime, tries again every 5 min after a failure, immediately
+/// re-maps when [`PortMapper::refresh`] is called (e.g. after a Wi-Fi roam or
+/// gateway change), and says when the external address changes (`Some`) or the
+/// mapping is lost (`None`). Stopping it (or dropping it) unmaps.
 pub struct PortMapper {
-    stop: Option<mpsc::Sender<()>>,
+    cmd: Option<mpsc::Sender<MapperCmd>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PortMapper {
     pub fn spawn(internal_port: u16, notify: Box<dyn Fn(Option<SocketAddr>) + Send>) -> PortMapper {
-        let (tx, rx) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel::<MapperCmd>();
         let thread = thread::spawn(move || {
             let mut current: Option<Mapping> = None;
+            let mut has_v6;
             loop {
+                // Best-effort IPv6 PCP firewall pinhole alongside IPv4 mapping
+                has_v6 = map_once_v6(internal_port, LIFETIME).is_some();
                 let wait = match map_once(internal_port, LIFETIME) {
                     Some(m) => {
                         if current.as_ref().map(|c| c.external) != Some(m.external) {
@@ -267,17 +397,40 @@ impl PortMapper {
                     }
                 };
                 match rx.recv_timeout(wait) {
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) | Ok(MapperCmd::Refresh) => {
+                        // Drain any burst of refresh signals
+                        while let Ok(c) = rx.try_recv() {
+                            if matches!(c, MapperCmd::Stop) {
+                                if let Some(m) = current {
+                                    unmap(&m, internal_port);
+                                }
+                                if has_v6 {
+                                    unmap_v6(internal_port);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Ok(MapperCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
             if let Some(m) = current {
                 unmap(&m, internal_port);
             }
+            if has_v6 {
+                unmap_v6(internal_port);
+            }
         });
         PortMapper {
-            stop: Some(tx),
+            cmd: Some(tx),
             thread: Some(thread),
+        }
+    }
+
+    /// Wakes the mapper immediately (e.g. on OS network/gateway change)
+    pub fn refresh(&self) {
+        if let Some(tx) = &self.cmd {
+            let _ = tx.send(MapperCmd::Refresh);
         }
     }
 
@@ -287,8 +440,8 @@ impl PortMapper {
 
 impl Drop for PortMapper {
     fn drop(&mut self) {
-        if let Some(tx) = self.stop.take() {
-            let _ = tx.send(());
+        if let Some(tx) = self.cmd.take() {
+            let _ = tx.send(MapperCmd::Stop);
         }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -366,10 +519,9 @@ fn mapped_v6(a: Ipv4Addr) -> [u8; 16] {
     a.to_ipv6_mapped().octets()
 }
 
-/// A MAP request for UDP `internal_port`, asking for the same external
-/// port, from `client` (our address towards the gateway)
-pub fn pcp_map_request(
-    client: Ipv4Addr,
+/// A MAP request for UDP `internal_port` over IPv4 or native IPv6 (firewall pinhole).
+pub fn pcp_map_request_ip(
+    client: IpAddr,
     nonce: &[u8; 12],
     internal_port: u16,
     lifetime: u32,
@@ -378,13 +530,28 @@ pub fn pcp_map_request(
     r[0] = 2; // version
     r[1] = 1; // MAP, a request
     r[4..8].copy_from_slice(&lifetime.to_be_bytes());
-    r[8..24].copy_from_slice(&mapped_v6(client));
+    let (client_bytes, ext_bytes) = match client {
+        IpAddr::V4(v4) => (mapped_v6(v4), mapped_v6(Ipv4Addr::UNSPECIFIED)),
+        IpAddr::V6(v6) => (v6.octets(), v6.octets()),
+    };
+    r[8..24].copy_from_slice(&client_bytes);
     r[24..36].copy_from_slice(nonce);
     r[36] = UDP;
     r[40..42].copy_from_slice(&internal_port.to_be_bytes());
     r[42..44].copy_from_slice(&internal_port.to_be_bytes());
-    r[44..60].copy_from_slice(&mapped_v6(Ipv4Addr::UNSPECIFIED));
+    r[44..60].copy_from_slice(&ext_bytes);
     r
+}
+
+/// A MAP request for UDP `internal_port`, asking for the same external
+/// port, from `client` (our address towards the gateway)
+pub fn pcp_map_request(
+    client: Ipv4Addr,
+    nonce: &[u8; 12],
+    internal_port: u16,
+    lifetime: u32,
+) -> [u8; 60] {
+    pcp_map_request_ip(IpAddr::V4(client), nonce, internal_port, lifetime)
 }
 
 /// A MAP response to our request: the external address and the lifetime
@@ -437,6 +604,29 @@ pub fn pcp_map(
     let nonce = pcp_nonce();
     let secs = lifetime.as_secs().min(u32::MAX as u64) as u32;
     let req = pcp_map_request(client, &nonce, internal_port, secs);
+    match exchange(gw, &req, UDP_BUDGET, |r| {
+        parse_pcp_response(r, &nonce, internal_port)
+    }) {
+        None => Err(Failure::NoAnswer),
+        Some(Err(f)) => Err(f),
+        Some(Ok((external, lifetime))) => Ok(Mapping {
+            external,
+            method: Method::Pcp,
+            lifetime,
+        }),
+    }
+}
+
+/// An IPv6 PCP MAP exchange (opens a firewall pinhole on IPv6 CPEs).
+pub fn pcp_map_v6(
+    gw: SocketAddr,
+    client: Ipv6Addr,
+    internal_port: u16,
+    lifetime: Duration,
+) -> Result<Mapping, Failure> {
+    let nonce = pcp_nonce();
+    let secs = lifetime.as_secs().min(u32::MAX as u64) as u32;
+    let req = pcp_map_request_ip(IpAddr::V6(client), &nonce, internal_port, secs);
     match exchange(gw, &req, UDP_BUDGET, |r| {
         parse_pcp_response(r, &nonce, internal_port)
     }) {

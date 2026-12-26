@@ -472,10 +472,16 @@ verified, the service sends its `hello` (and any newer `admins`/`crl`).
 After `hello`, either side may send:
 
 - `{"t":"endpoints","endpoints":[...]}`: where the sender can be reached
-  now (sent again when that changes). This is Tailscale's *call me maybe*:
-  as soon as a side learns the other's endpoints it pings them, while the
-  other pings its own, so both NATs see outgoing packets and let the
-  answers in.
+  now (sent again when that changes).
+- `{"t":"punch","endpoints":[...],"hard_nat":false,"birthday":false}`:
+  Tailscale's *call me maybe*. Sent when a session is still on the relay
+  or after a network change so both peers probe each other simultaneously.
+  When one peer is behind an endpoint-dependent (hard/symmetric) NAT and
+  the other behind an easy NAT (or after normal punching fails), `birthday`
+  is set: the hard-NAT side opens up to 256 ephemeral UDP sockets targeting
+  the peer's reflexive address while the easy-NAT side sprays 256 random
+  ports on the hard-NAT peer's public IP, binding the winning ephemeral
+  socket once a `path_response` succeeds.
 - `{"t":"crl","crl":<bin>}`: from the side whose `hello` showed the
   newer list.
 - `{"t":"admins","lists":[<bin>,...]}`: the admin lists after the other
@@ -548,22 +554,38 @@ list, the end of a stream) isn't lost to the close.
 
 ### Finding out where we are
 
-- **Local**: the addresses of the interfaces (not loopback, not IPv6
-  link-local) with the member's port.
-- **Reflexive**: a `probe` to the relay's UDP port (on each of its
-  addresses, v4 and v6) from the member's UDP socket, at start and every
-  20s; the `probe_reply` gives the address the NAT maps that socket to.
-  The relay also tells it on the control stream.
-- **Mapped**: PCP, then NAT-PMP, then UPnP IGD on the default gateway,
-  for the member's UDP port, for 2 hours, renewed after 1.
+- **Local**: the addresses of physical/non-virtual interfaces (filtering
+  out loopback, link-local, Docker/bridge, VPN/tunnel, and peer-to-peer
+  interfaces) with the member's port, watched via OS link/route change
+  events (`PF_ROUTE` / `AF_NETLINK`).
+- **Reflexive & NAT classification**: a `probe` to each relay's UDP port
+  (on each of its addresses, v4 and v6) from the member's UDP socket, at
+  start, on link changes, and every 20s; the `probe_reply` measures RTT
+  (selecting the lowest-RTT `home_relay`) and compares observed external
+  ports across distinct destination IPs (and peer `path_response`
+  observations) to detect endpoint-dependent (hard/symmetric) NATs. A
+  self-probe to our own reflexive IPv4 tests router hairpinning.
+- **Mapped**: PCP (IPv4 and IPv6 firewall pinholes), NAT-PMP, and UPnP
+  IGD on the default gateway (probed concurrently, refreshed immediately
+  on link/gateway changes, rejecting RFC 1918 and CGNAT double-NAT IPs).
+- **NAT64 & PMTUD**: detects RFC 7050 `ipv4only.arpa` NAT64 prefixes for
+  IPv6-only networks; caps relayed UDP packets to 1160 bytes (fitting
+  IPv6's 1280-byte minimum MTU after relay framing) and runs DPLPMTUD
+  padded probes up to 1360 bytes on direct UDP paths with `IP_DONTFRAG`
+  and PTO blackhole recovery.
 
-## The relay
+## Relays
 
-The relay listens on one port, UDP and TCP (7700 by default), serving all
-four suites simultaneously. A member has one session with it, UDP if it
-answers within 1s, TCP otherwise (trying again from 1s up to 30s apart).
-It's a session as between a client and a service (packets, frames,
-control stream) where the relay is the responder.
+Each relay listens on one port, UDP and TCP (7700 by default), serving all
+four suites simultaneously. On TCP, relays auto-detect raw u16-BE framing
+or an `HTTP/1.1 Upgrade: collective` handshake on the same port (allowing
+HTTP `CONNECT` proxies and external TLS termination on port 443 via
+nginx/Caddy). A membership may list several relays (`relay` plus `relays`):
+members connect with UDP-first + Happy Eyeballs TCP fallback across all
+resolved addresses, select their lowest-RTT registered relay as their
+`home_relay`, advertise `home_relay` in the directory, forward peer packets
+via the recipient's `home_relay`, and fail over automatically if a relay
+goes down.
 
 **Several collectives.** A relay serves the collectives its operator
 added (by their 32-byte ids), and may add and remove them while it runs.
@@ -657,8 +679,7 @@ fragment, a `resp` fragment, a `cookie`, or a `data` packet), so the
 relay forwards what it can't read. Datagrams that don't fit the window
 are dropped: the reliability between the two makes up for it.
 
-## Not done (yet)
+## Future work
 
-- Several relays (the directory entry and the endpoint kinds leave room
-  for a `home relay`; a member would reach a peer at the peer's relay).
-- Hard NAT tricks (birthday probing of port ranges).
+- Native TLS client/server termination in `collective-relay` (currently
+  delegated to an external reverse proxy via `HTTP/1.1 Upgrade: collective`).

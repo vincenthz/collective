@@ -22,9 +22,13 @@ pub const RELAY_INIT: u8 = 6;
 /// Stateless anti-amplification cookie from responder to initiator
 pub const COOKIE: u8 = 7;
 
-/// A packet between members, on any path
+/// Default packet cap between members on direct paths (fits IPv6 1280 MTU)
 pub const MAX_PACKET: usize = 1200;
-/// A packet between a member and the relay (it wraps forwarded ones)
+/// Safe packet cap when forwarding over a UDP relay (1160 + 65 relay framing + 48 IPv6/UDP = 1273 <= 1280)
+pub const SAFE_RELAY_PEER_PACKET: usize = 1160;
+/// Upper direct-path packet cap unlocked via DPLPMTUD padded probes (1360 + 48 = 1408 <= 1492 PPPoE)
+pub const MAX_PMTUD_PACKET: usize = 1360;
+/// Maximum packet between a member and the relay (it wraps forwarded ones)
 pub const MAX_RELAY_PACKET: usize = 1400;
 /// Max handshake payload per fragment (keeps every fragment <= MAX_PACKET)
 pub const MAX_FRAG_PAYLOAD: usize = 1120;

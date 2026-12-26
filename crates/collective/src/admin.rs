@@ -381,6 +381,7 @@ pub fn join(id: u64, invite: &Invite, name: &str) -> ToRelay {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Joined {
     /// the request is in, waiting for an admin
     Pending,

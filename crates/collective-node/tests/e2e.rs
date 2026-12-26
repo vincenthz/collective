@@ -711,6 +711,143 @@ fn live_ephemeral_rekey_and_conn_flow_control() {
     drop(relay);
 }
 
+#[test]
+fn multi_relay_and_http_upgrade_end_to_end() {
+    let suite = Suite::Classic25519;
+    let r1_keys = RelayKeys::generate(random());
+    let r2_keys = RelayKeys::generate(random());
+    let p1 = pick_port();
+    let p2 = pick_port();
+    let r1_addr = relay_addr_for(&r1_keys, suite, p1);
+    let r2_addr = relay_addr_for(&r2_keys, suite, p2);
+    let admin = founder(&r1_addr, suite, suite);
+
+    let r1 = Relay::start(collective_relay::Config {
+        keys: r1_keys.clone(),
+        collectives: vec![admin.collective],
+        listen: vec![format!("127.0.0.1:{p1}").parse::<SocketAddr>().unwrap()],
+        state: None,
+        log: Some(log("r1")),
+    })
+    .unwrap();
+    let r2 = Relay::start(collective_relay::Config {
+        keys: r2_keys.clone(),
+        collectives: vec![admin.collective],
+        listen: vec![format!("127.0.0.1:{p2}").parse::<SocketAddr>().unwrap()],
+        state: None,
+        log: Some(log("r2")),
+    })
+    .unwrap();
+
+    // 1) Verify HTTP/1.1 `Upgrade: collective` works over TCP on RelayClient
+    let mut http_cli =
+        RelayClient::connect_with(&admin.me, &r1_addr, &admin.collective, None, true).unwrap();
+    let _ = http_cli
+        .admin(&admin.key, admin.founder.as_ref(), &AdminOp::State { cursor: 0 })
+        .unwrap();
+    drop(http_cli);
+
+    // 2) Verify HTTP `CONNECT` proxy + HTTP/1.1 Upgrade works end-to-end
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_thread = thread::spawn(move || {
+        if let Ok((mut client, _)) = proxy_listener.accept() {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let end = loop {
+                let n = client.read(&mut tmp).unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(e) = collective_node::http::find_header_end(&buf) {
+                    break e;
+                }
+            };
+            let head = std::str::from_utf8(&buf[..end]).unwrap();
+            let target = head.split_whitespace().nth(1).unwrap().to_string();
+            let trailing = buf[end + 4..].to_vec();
+            let mut upstream = std::net::TcpStream::connect(&target).unwrap();
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            if !trailing.is_empty() {
+                upstream.write_all(&trailing).unwrap();
+            }
+            let mut c2 = client.try_clone().unwrap();
+            let mut u2 = upstream.try_clone().unwrap();
+            let t1 = thread::spawn(move || {
+                let _ = std::io::copy(&mut client, &mut upstream);
+                let _ = upstream.shutdown(std::net::Shutdown::Both);
+            });
+            let _ = std::io::copy(&mut u2, &mut c2);
+            let _ = t1.join();
+        }
+    });
+    // Use non-loopback target check bypass via direct dial_blocking test on proxy
+    let proxy_cfg = collective_node::http::ProxyConfig {
+        addr: proxy_addr.to_string(),
+        auth_b64: None,
+    };
+    let mut p_stream = std::net::TcpStream::connect(proxy_addr).unwrap();
+    p_stream
+        .write_all(&collective_node::http::connect_request(
+            &r1_addr.addr,
+            proxy_cfg.auth_b64.as_deref(),
+        ))
+        .unwrap();
+    let mut resp = [0u8; 256];
+    let n = p_stream.read(&mut resp).unwrap();
+    assert_eq!(collective_node::http::parse_status(&resp[..n]), Some(200));
+    p_stream
+        .write_all(&collective_node::http::upgrade_request(&r1_addr.addr))
+        .unwrap();
+    let n = p_stream.read(&mut resp).unwrap();
+    assert_eq!(collective_node::http::parse_status(&resp[..n]), Some(101));
+    drop(p_stream);
+    let _ = proxy_thread.join();
+
+    // 3) Multi-relay membership [R1, R2] with HTTP Upgrade enabled on nodes + failover when R1 stops
+    let trust = admin.state().unwrap().trust;
+    let id_svc = Identity::generate(suite, random());
+    let cert_svc = admin
+        .certify(Role::Service, id_svc.public.clone(), "svc", 0)
+        .unwrap();
+    let m_svc = (
+        id_svc,
+        Membership::with_relays(&cert_svc, vec![r1_addr.clone(), r2_addr.clone()], &trust).unwrap(),
+    );
+    let id_cli = Identity::generate(suite, random());
+    let cert_cli = admin
+        .certify(Role::Client, id_cli.public.clone(), "cli", 0)
+        .unwrap();
+    let m_cli = (
+        id_cli,
+        Membership::with_relays(&cert_cli, vec![r1_addr.clone(), r2_addr.clone()], &trust).unwrap(),
+    );
+
+    let mut svc_cfg = config(&m_svc, "mr-svc", false);
+    svc_cfg.http_upgrade = true;
+    let mut cli_cfg = config(&m_cli, "mr-cli", false);
+    cli_cfg.http_upgrade = true;
+
+    let svc = Arc::new(Node::start(svc_cfg).unwrap());
+    echo_server(svc.clone());
+    let cli = Node::start(cli_cfg).unwrap();
+
+    wait_for("multi-relay registered", Duration::from_secs(10), || {
+        svc.status().unwrap().relay && cli.status().unwrap().relay
+    });
+    echo(&cli, "svc", 128 << 10);
+
+    // Drop relay 1: relay 2 is still up so echo continues working seamlessly!
+    drop(r1);
+    thread::sleep(Duration::from_millis(300));
+    wait_for("still registered via r2", Duration::from_secs(10), || {
+        svc.status().unwrap().relay && cli.status().unwrap().relay
+    });
+    echo(&cli, "svc", 128 << 10);
+
+    drop((cli, svc, r2));
+}
+
 /// Whether the relay answers an init for `collective` on `suite`
 /// (handling stateless anti-amplification cookies for fragmented PQ inits)
 fn answers(relay: &RelayAddr, collective: &CollectiveId, suite: Suite) -> bool {

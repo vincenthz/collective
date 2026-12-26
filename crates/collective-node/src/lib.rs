@@ -9,6 +9,7 @@
 pub mod admin;
 pub mod files;
 pub mod fsec;
+pub mod http;
 pub mod netif;
 pub mod node;
 pub mod os;

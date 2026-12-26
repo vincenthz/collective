@@ -214,9 +214,20 @@ struct Conn {
     authed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcpFraming {
+    /// First bytes not yet inspected (auto-detect raw vs HTTP/1.1 Upgrade)
+    Detect,
+    /// Reading HTTP/1.1 Upgrade request headers until `\r\n\r\n`
+    HttpUpgrade,
+    /// Raw u16-BE length-prefixed collective packets
+    Raw,
+}
+
 struct TcpConn {
     stream: TcpStream,
     addr: SocketAddr,
+    framing: TcpFraming,
     rbuf: Vec<u8>,
     wbuf: VecDeque<u8>,
     last: Instant,
@@ -225,6 +236,7 @@ struct TcpConn {
 struct Online {
     index: u32,
     endpoints: Vec<Endpoint>,
+    home_relay: Option<KeyId>,
 }
 
 enum Command {
@@ -543,6 +555,7 @@ impl Group {
             cert: cert.to_bytes(),
             online: o.is_some(),
             endpoints: o.map(|o| o.endpoints.clone()).unwrap_or_default(),
+            home_relay: o.and_then(|o| o.home_relay),
         })
     }
 
@@ -603,6 +616,7 @@ impl Group {
                 admins,
                 founder,
                 endpoints,
+                home_relay,
             } => {
                 self.maybe_learn_founder(founder.as_deref());
                 let shown = match Cert::from_bytes(&cert) {
@@ -667,7 +681,14 @@ impl Group {
                     self.dirty = true;
                 }
                 let endpoints = sanitize_endpoints(endpoints);
-                self.online.insert(from, Online { index, endpoints });
+                self.online.insert(
+                    from,
+                    Online {
+                        index,
+                        endpoints,
+                        home_relay,
+                    },
+                );
                 let c = cx.conns.get_mut(&index).unwrap();
                 c.member = Some(from);
                 c.authed = true;
@@ -693,16 +714,23 @@ impl Group {
                 self.log(cx, &format!("{role} {name} registered ({})", from.short()));
                 self.push_member(cx, from);
             }
-            ToRelay::Endpoints { endpoints } => {
+            ToRelay::Endpoints {
+                endpoints,
+                home_relay,
+            } => {
                 let Some(k) = cx.conns[&index].member else {
                     return;
                 };
                 let endpoints = sanitize_endpoints(endpoints);
                 if let Some(o) = self.online.get_mut(&k) {
-                    if o.endpoints == endpoints {
+                    let hr_changed = home_relay.is_some() && o.home_relay != home_relay;
+                    if o.endpoints == endpoints && !hr_changed {
                         return;
                     }
                     o.endpoints = endpoints;
+                    if home_relay.is_some() {
+                        o.home_relay = home_relay;
+                    }
                 }
                 self.push_member(cx, k);
             }
@@ -1431,6 +1459,7 @@ impl Server {
             TcpConn {
                 stream,
                 addr,
+                framing: TcpFraming::Detect,
                 rbuf: Vec::new(),
                 wbuf: VecDeque::new(),
                 last: now,
@@ -1471,7 +1500,46 @@ impl Server {
                         }
                     }
                 }
-                while !dead && c.rbuf.len() >= 2 {
+                // Auto-detect HTTP/1.1 Upgrade vs raw binary framing on the first bytes.
+                // Raw u16-BE packet lengths are <= MAX_RELAY_PACKET (1400, high byte <= 0x05),
+                // so ASCII "GET " (0x47...) is unambiguously an HTTP/1.1 upgrade request.
+                if !dead && c.framing == TcpFraming::Detect {
+                    if c.rbuf.len() >= 4 {
+                        if c.rbuf.starts_with(b"GET ") {
+                            c.framing = TcpFraming::HttpUpgrade;
+                        } else {
+                            c.framing = TcpFraming::Raw;
+                        }
+                    } else if !c.rbuf.is_empty() && !b"GET ".starts_with(&c.rbuf) {
+                        c.framing = TcpFraming::Raw;
+                    }
+                }
+                if !dead && c.framing == TcpFraming::HttpUpgrade {
+                    if let Some(end) = find_header_end(&c.rbuf) {
+                        let ok = valid_http_upgrade(&c.rbuf[..end]);
+                        c.rbuf.drain(..end + 4);
+                        if ok {
+                            c.wbuf.extend(
+                                b"HTTP/1.1 101 Switching Protocols\r\n\
+                                  Upgrade: collective\r\n\
+                                  Connection: Upgrade\r\n\r\n",
+                            );
+                            c.framing = TcpFraming::Raw;
+                        } else {
+                            c.wbuf.extend(
+                                b"HTTP/1.1 426 Upgrade Required\r\n\
+                                  Upgrade: collective\r\n\
+                                  Connection: close\r\n\
+                                  Content-Length: 0\r\n\r\n",
+                            );
+                            let _ = flush_tcp(c);
+                            dead = true;
+                        }
+                    } else if c.rbuf.len() > 8192 {
+                        dead = true;
+                    }
+                }
+                while !dead && c.framing == TcpFraming::Raw && c.rbuf.len() >= 2 {
                     let len = u16::from_be_bytes([c.rbuf[0], c.rbuf[1]]) as usize;
                     if len > MAX_RELAY_PACKET {
                         dead = true;
@@ -2001,4 +2069,53 @@ fn flush_tcp(c: &mut TcpConn) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn valid_http_upgrade(head: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let mut lines = text.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return false;
+    };
+    if !req_line.starts_with("GET ") || !req_line.ends_with(" HTTP/1.1") {
+        return false;
+    }
+    let (mut has_upgrade, mut has_conn) = (false, false);
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("collective") {
+            has_upgrade = true;
+        } else if k.eq_ignore_ascii_case("connection")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        {
+            has_conn = true;
+        }
+    }
+    has_upgrade && has_conn
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_upgrade_validation() {
+        let ok = b"GET /collective HTTP/1.1\r\nHost: relay.example:443\r\nConnection: keep-alive, Upgrade\r\nUpgrade: collective";
+        assert!(valid_http_upgrade(ok));
+        let bad_proto = b"GET /collective HTTP/1.1\r\nHost: relay.example\r\nConnection: Upgrade\r\nUpgrade: websocket";
+        assert!(!valid_http_upgrade(bad_proto));
+        let plain = b"GET / HTTP/1.1\r\nHost: relay.example";
+        assert!(!valid_http_upgrade(plain));
+    }
 }

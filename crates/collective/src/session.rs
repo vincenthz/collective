@@ -13,7 +13,10 @@ use crate::random::Random;
 use crate::ranges::Ranges;
 use crate::recovery::{MAX_ACK_DELAY, NewReno, Pacer, Rtt};
 use crate::stream::{CONN_WINDOW, Read, Stream, WINDOW};
-use crate::wire::{self, Ack, DATA_HEADER, Frame, PathAddr};
+use crate::wire::{
+    self, Ack, DATA_HEADER, Frame, MAX_PMTUD_PACKET, MAX_RELAY_PACKET, PathAddr,
+    SAFE_RELAY_PEER_PACKET,
+};
 
 /// The control stream
 pub const CONTROL: u64 = 0;
@@ -92,6 +95,7 @@ pub struct Path {
     pub origin: Origin,
     pub rtt: Option<Duration>,
     pub last_pong: Option<Instant>,
+    pub last_data: Option<Instant>,
     challenges: Vec<([u8; 8], Instant)>,
     last_challenge: Option<Instant>,
 }
@@ -117,6 +121,9 @@ pub enum Event {
     Observed(SocketAddr),
     /// UDP doesn't get through: try TCP to these
     WantTcp(Vec<SocketAddr>),
+    /// Still on the relay while in use: send a synchronized Punch (CallMeMaybe)
+    /// to coordinate simultaneous direct probing with the peer
+    WantPunch,
     /// Ephemeral re-handshake completed for key epoch
     Rekeyed(u64),
     Closed(String),
@@ -251,6 +258,16 @@ pub struct Session {
     staged: Option<StagedKey>,
     retired_indices: Vec<u32>,
     max_packet: usize,
+    max_recv_packet: usize,
+    /// Current effective outgoing packet size cap (1160 on relay, 1200 default direct,
+    /// up to MAX_PMTUD_PACKET=1360 once DPLPMTUD succeeds)
+    path_mtu: usize,
+    /// In-flight PMTUD padded probe: (target_path, challenge_token, target_mtu)
+    pmtud_probe: Option<(PathAddr, [u8; 8], usize)>,
+    /// Queued PMTUD probe packet to transmit: (target_path, challenge_token, target_mtu)
+    pmtud_pending: Option<(PathAddr, [u8; 8], usize)>,
+    /// Whether PMTUD has already been attempted for the current active direct path
+    pmtud_tried: bool,
     pub confirmed: bool,
 
     // receiving
@@ -275,6 +292,8 @@ pub struct Session {
     queued: VecDeque<Queued>,
     responses: VecDeque<(PathAddr, [u8; 8])>,
     challenges: VecDeque<(PathAddr, [u8; 8])>,
+    /// Active birthday-paradox challenge tokens (recognised from any UDP source)
+    birthday_challenges: Vec<([u8; 8], Instant)>,
     datagrams: VecDeque<Vec<u8>>,
 
     // streams & connection-level flow control (applies to all non-CONTROL streams)
@@ -334,6 +353,12 @@ impl Session {
         let mut streams = BTreeMap::new();
         streams.insert(CONTROL, Stream::new());
         let hash = keys.hash;
+        let initial_mtu = if path == PathAddr::Relay {
+            max_packet.min(SAFE_RELAY_PEER_PACKET)
+        } else {
+            max_packet
+        };
+        let max_recv_packet = max_packet.max(MAX_RELAY_PACKET);
         Session {
             random,
             peer,
@@ -355,6 +380,11 @@ impl Session {
             staged: None,
             retired_indices: Vec::new(),
             max_packet,
+            max_recv_packet,
+            path_mtu: initial_mtu,
+            pmtud_probe: None,
+            pmtud_pending: None,
+            pmtud_tried: false,
             confirmed: initiator,
             to_ack: Ranges::new(),
             ack_dirty: false,
@@ -375,6 +405,7 @@ impl Session {
             queued: VecDeque::new(),
             responses: VecDeque::new(),
             challenges: VecDeque::new(),
+            birthday_challenges: Vec::new(),
             datagrams: VecDeque::new(),
             streams,
             next_stream: if initiator { 1 } else { 2 },
@@ -421,6 +452,16 @@ impl Session {
 
     pub fn paths(&self) -> &[Path] {
         &self.paths
+    }
+
+    /// Current effective outgoing packet cap (incorporating relay safety cap and DPLPMTUD)
+    pub fn path_mtu(&self) -> usize {
+        self.path_mtu
+    }
+
+    /// Consecutive probe timeouts on the current path (0 when healthy)
+    pub fn pto_count(&self) -> u32 {
+        self.pto_count
     }
 
     pub fn key_epoch(&self) -> u64 {
@@ -623,19 +664,19 @@ impl Session {
             return;
         };
         let plain = match slot {
-            Slot::Current => self.curr_recv.decrypt(counter, header, ct, self.max_packet),
+            Slot::Current => self.curr_recv.decrypt(counter, header, ct, self.max_recv_packet),
             Slot::Staged => self
                 .staged
                 .as_mut()
                 .unwrap()
                 .recv
-                .decrypt(counter, header, ct, self.max_packet),
+                .decrypt(counter, header, ct, self.max_recv_packet),
             Slot::Prev => self
                 .prev_recv
                 .as_mut()
                 .unwrap()
                 .slot
-                .decrypt(counter, header, ct, self.max_packet),
+                .decrypt(counter, header, ct, self.max_recv_packet),
         };
         let Some(plain) = plain else {
             return;
@@ -713,6 +754,31 @@ impl Session {
         if !self.confirmed {
             self.confirmed = true;
             self.events.push_back(Event::Confirmed);
+        }
+        // Passive peer-reflexive roaming: if authenticated data arrives from a
+        // direct address we don't know (or don't currently trust), record it
+        // and immediately challenge it rather than waiting for TRUST expiry.
+        if self.probing && from.is_direct() {
+            let has_data_frame = frames.iter().any(|f| {
+                !matches!(
+                    f,
+                    Frame::PathChallenge(_) | Frame::PathResponse { .. } | Frame::Padding
+                )
+            });
+            if !self.paths.iter().any(|p| p.addr == from) && self.paths.len() < MAX_PATHS {
+                self.add_path(from, Origin::PeerReflexive, now);
+                self.events.push_back(Event::PathSeen(from));
+                self.challenge(from, now);
+            } else if from != self.path
+                && !self.paths.iter().any(|p| p.addr == from && p.trusted(now))
+            {
+                self.challenge(from, now);
+            }
+            if has_data_frame
+                && let Some(p) = self.paths.iter_mut().find(|p| p.addr == from)
+            {
+                p.last_data = Some(now);
+            }
         }
         let eliciting = frames.iter().any(|f| f.eliciting());
         if eliciting || frames.iter().any(|f| matches!(f, Frame::Stream { .. })) {
@@ -1055,6 +1121,7 @@ impl Session {
             origin,
             rtt: None,
             last_pong: None,
+            last_data: None,
             challenges: Vec::new(),
             last_challenge: None,
         });
@@ -1087,6 +1154,64 @@ impl Session {
         }
     }
 
+    /// Immediately probes all known direct candidate paths (used when receiving
+    /// a synchronized `Punch` / CallMeMaybe message from the peer).
+    pub fn probe_now(&mut self, now: Instant) {
+        if !self.probing || self.closed.is_some() {
+            return;
+        }
+        let addrs: Vec<PathAddr> = self.paths.iter().map(|p| p.addr).collect();
+        for a in addrs {
+            self.challenge(a, now);
+        }
+        if self.probe_started.is_none() && !self.paths.is_empty() {
+            self.probe_started = Some(now);
+        }
+    }
+
+    /// Creates a fresh sealed `PathChallenge` packet for birthday-paradox probing
+    /// and registers its 8-byte token so a `PathResponse` from *any* direct UDP
+    /// source address validates that path without bloating `self.paths`.
+    pub fn seal_birthday_challenge(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.probing || self.closed.is_some() {
+            return None;
+        }
+        let data: [u8; 8] = self.random.bytes();
+        self.birthday_challenges
+            .retain(|(_, t)| now.saturating_duration_since(*t) <= TRUST);
+        if self.birthday_challenges.len() >= 16 {
+            self.birthday_challenges.remove(0);
+        }
+        self.birthday_challenges.push((data, now));
+        let mut f = Vec::new();
+        Frame::PathChallenge(data).encode(&mut f);
+        self.seal(&f, now)
+    }
+
+    /// Creates another sealed packet carrying an existing birthday token (so a
+    /// single birthday burst of 256 packets shares one token slot while keeping
+    /// strictly unique AEAD counters).
+    pub fn seal_birthday_challenge_with(&mut self, token: [u8; 8], now: Instant) -> Option<Vec<u8>> {
+        if !self.probing || self.closed.is_some() {
+            return None;
+        }
+        let mut f = Vec::new();
+        Frame::PathChallenge(token).encode(&mut f);
+        self.seal(&f, now)
+    }
+
+    /// Allocates and registers a fresh birthday-probing challenge token.
+    pub fn new_birthday_token(&mut self, now: Instant) -> [u8; 8] {
+        let data: [u8; 8] = self.random.bytes();
+        self.birthday_challenges
+            .retain(|(_, t)| now.saturating_duration_since(*t) <= TRUST);
+        if self.birthday_challenges.len() >= 16 {
+            self.birthday_challenges.remove(0);
+        }
+        self.birthday_challenges.push((data, now));
+        data
+    }
+
     fn challenge(&mut self, addr: PathAddr, now: Instant) {
         let Some(p) = self.paths.iter_mut().find(|p| p.addr == addr) else {
             return;
@@ -1112,13 +1237,49 @@ impl Session {
         data: [u8; 8],
         observed: Option<SocketAddr>,
     ) {
+        // Check if this answers an in-flight DPLPMTUD padded probe
+        if let Some((target, token, mtu)) = self.pmtud_probe
+            && target == from
+            && token == data
+        {
+            self.pmtud_probe = None;
+            if self.path == from {
+                self.path_mtu = mtu;
+            }
+            if let Some(p) = self.paths.iter_mut().find(|p| p.addr == from) {
+                p.last_pong = Some(now);
+            }
+            if let Some(o) = observed {
+                self.events.push_back(Event::Observed(o));
+            }
+            return;
+        }
+        let sent = if let Some(p) = self.paths.iter_mut().find(|p| p.addr == from)
+            && let Some(i) = p.challenges.iter().position(|(d, _)| *d == data)
+        {
+            let (_, s) = p.challenges.remove(i);
+            Some(s)
+        } else if from.is_direct()
+            && let Some((_, s)) = self
+                .birthday_challenges
+                .iter()
+                .find(|(d, _)| *d == data)
+                .copied()
+        {
+            if !self.paths.iter().any(|p| p.addr == from) && self.paths.len() < MAX_PATHS {
+                self.add_path(from, Origin::PeerReflexive, now);
+                self.events.push_back(Event::PathSeen(from));
+            }
+            Some(s)
+        } else {
+            None
+        };
+        let Some(sent) = sent else {
+            return;
+        };
         let Some(p) = self.paths.iter_mut().find(|p| p.addr == from) else {
             return;
         };
-        let Some(i) = p.challenges.iter().position(|(d, _)| *d == data) else {
-            return;
-        };
-        let (_, sent) = p.challenges.remove(i);
         let rtt = now.saturating_duration_since(sent);
         p.rtt = Some(match p.rtt {
             Some(old) => (old * 3 + rtt) / 4,
@@ -1154,7 +1315,32 @@ impl Session {
                 .map(|p| p.addr)
         };
         let cur_trusted = self.paths.iter().any(|p| p.addr == cur && p.trusted(now));
-        let new = if let Some(b) = best(false) {
+        // Detect NAT port rebinding: if the peer is actively sending authenticated
+        // Data from a different trusted UDP port on the same IP, switch immediately
+        // instead of waiting for the dead old port's TRUST window to expire.
+        let rebind = match cur {
+            PathAddr::Udp(old) if cur_trusted => {
+                let cur_data = self
+                    .paths
+                    .iter()
+                    .find(|p| p.addr == cur)
+                    .and_then(|p| p.last_data);
+                self.paths
+                    .iter()
+                    .filter(|p| {
+                        p.trusted(now)
+                            && matches!(p.addr, PathAddr::Udp(a) if a.ip() == old.ip() && a.port() != old.port())
+                            && p.last_data.is_some()
+                            && p.last_data > cur_data
+                    })
+                    .max_by_key(|p| p.last_data)
+                    .map(|p| p.addr)
+            }
+            _ => None,
+        };
+        let new = if let Some(r) = rebind {
+            r
+        } else if let Some(b) = best(false) {
             match (
                 cur_trusted && matches!(cur, PathAddr::Udp(_)),
                 rtt_of(b, &self.paths),
@@ -1189,12 +1375,28 @@ impl Session {
         };
         if new != cur {
             self.path = new;
+            // Reset PMTUD and pick safe baseline MTU for the new path
+            self.pmtud_probe = None;
+            self.pmtud_pending = None;
+            self.pmtud_tried = false;
+            self.path_mtu = if new == PathAddr::Relay {
+                self.max_packet.min(SAFE_RELAY_PEER_PACKET)
+            } else {
+                self.max_packet
+            };
+            // Falling back to relay (e.g. after roaming onto a UDP-blocked network):
+            // clear udp_answered & tcp_asked so direct TCP fallback can trigger again.
+            if new == PathAddr::Relay {
+                self.udp_answered = false;
+                self.tcp_asked = None;
+                self.probe_started = Some(now);
+            }
             // another path: measure it again
             self.rtt = Rtt::default();
             if let Some(r) = rtt_of(new, &self.paths) {
                 self.rtt.update(r, Duration::ZERO);
             }
-            self.cc = NewReno::new(self.max_packet);
+            self.cc = NewReno::new(self.path_mtu);
             self.pacer.reset(now);
             self.pace_at = None;
             self.events.push_back(Event::PathChanged(new));
@@ -1216,9 +1418,24 @@ impl Session {
             if self.probe_started.is_none() && !self.paths.is_empty() {
                 self.probe_started = Some(now);
             }
+            // While stuck on the relay and in use, request a synchronized
+            // Punch (CallMeMaybe) so both sides open NAT pinholes together.
+            if used && self.path == PathAddr::Relay && self.relay_ok {
+                self.events.push_back(Event::WantPunch);
+            }
             self.next_probe = used.then_some(now + PROBE_EVERY);
         } else if self.next_probe.is_none() && used {
             self.next_probe = Some(now);
+        }
+        // Schedule one DPLPMTUD padded probe once a direct UDP path is active
+        if used
+            && matches!(self.path, PathAddr::Udp(_))
+            && !self.pmtud_tried
+            && self.path_mtu < MAX_PMTUD_PACKET
+        {
+            self.pmtud_tried = true;
+            let token: [u8; 8] = self.random.bytes();
+            self.pmtud_pending = Some((self.path, token, MAX_PMTUD_PACKET));
         }
         if used && self.path.is_direct() {
             let due = self
@@ -1361,6 +1578,15 @@ impl Session {
             && t <= now
         {
             self.pto_count += 1;
+            // DPLPMTUD blackhole detection (RFC 8899 §5.4): on direct peer
+            // sessions, if consecutive PTOs occur above the safe baseline MTU,
+            // drop back immediately. Never shrink relay transport sessions
+            // (probing == false), which must carry full forwarded peer packets.
+            if self.probing && self.pto_count >= 2 && self.path_mtu > SAFE_RELAY_PEER_PACKET {
+                self.path_mtu = SAFE_RELAY_PEER_PACKET;
+                self.pmtud_probe = None;
+                self.pmtud_pending = None;
+            }
             if self.pto_count >= 4 {
                 self.cc.on_persistent_congestion();
             }
@@ -1442,12 +1668,27 @@ impl Session {
             Frame::PathChallenge(data).encode(&mut f);
             return self.seal(&f, now).map(|p| (to, p));
         }
+        if let Some((to, token, target_mtu)) = self.pmtud_pending.take() {
+            let pn_base_len = if self.send_base_acked {
+                0
+            } else {
+                wire::pn_base_overhead(self.send_base)
+            };
+            let target_plain = target_mtu.saturating_sub(DATA_HEADER + TAG + pn_base_len);
+            let mut f = Vec::with_capacity(target_plain);
+            Frame::PathChallenge(token).encode(&mut f);
+            if f.len() < target_plain {
+                f.resize(target_plain, 0);
+            }
+            self.pmtud_probe = Some((to, token, target_mtu));
+            return self.seal(&f, now).map(|p| (to, p));
+        }
         let pn_base_len = if self.send_base_acked {
             0
         } else {
             wire::pn_base_overhead(self.send_base)
         };
-        let budget = self.max_packet - DATA_HEADER - TAG - pn_base_len;
+        let budget = self.path_mtu.saturating_sub(DATA_HEADER + TAG + pn_base_len);
         let mut out = Vec::with_capacity(budget);
         let mut frames = Vec::new();
 
@@ -1518,7 +1759,7 @@ impl Session {
             }
         }
 
-        let cwnd_ok = self.in_flight + self.max_packet <= self.cc.window;
+        let cwnd_ok = self.in_flight + self.path_mtu <= self.cc.window;
         let pace_at = if cwnd_ok && self.probes == 0 && self.has_paced_data() {
             self.pacer.delay(now, self.cc.window, self.rtt.srtt)
         } else {
@@ -2435,5 +2676,153 @@ mod tests {
         assert!(!b.take_retired_indices().is_empty());
         assert_eq!(a.local_indices().len(), 1);
         assert_eq!(b.local_indices().len(), 1);
+    }
+
+    #[test]
+    fn pmtud_upgrade_and_blackhole_fallback() {
+        use crate::wire::Packet;
+        let (mut a, mut b, now) = pair(true);
+        // Relay path caps outgoing peer packets to SAFE_RELAY_PEER_PACKET (1160)
+        assert_eq!(a.path_mtu(), SAFE_RELAY_PEER_PACKET);
+        let da = PathAddr::Udp("10.0.0.2:7701".parse().unwrap());
+        let db = PathAddr::Udp("10.0.0.1:7701".parse().unwrap());
+        a.add_candidate(da, Origin::Local, now);
+        b.add_candidate(db, Origin::Local, now);
+        let id = a.open_stream(now).unwrap();
+        let mut t = now;
+        let mut saw_pmtud_pkt = false;
+        for _ in 0..40 {
+            a.tick(t);
+            b.tick(t);
+            while let Some((to, p)) = a.poll_transmit(t) {
+                if p.len() == MAX_PMTUD_PACKET {
+                    saw_pmtud_pkt = true;
+                }
+                let from = if to == da { db } else { PathAddr::Relay };
+                if let Some(Packet::Data {
+                    receiver,
+                    counter,
+                    header,
+                    ciphertext,
+                }) = wire::parse_packet(&p)
+                {
+                    b.handle(t, from, receiver, counter, header, ciphertext);
+                }
+            }
+            while let Some((to, p)) = b.poll_transmit(t) {
+                let from = if to == db { da } else { PathAddr::Relay };
+                if let Some(Packet::Data {
+                    receiver,
+                    counter,
+                    header,
+                    ciphertext,
+                }) = wire::parse_packet(&p)
+                {
+                    a.handle(t, from, receiver, counter, header, ciphertext);
+                }
+            }
+            if a.path == da && a.path_mtu() == MAX_PMTUD_PACKET {
+                break;
+            }
+            t += Duration::from_millis(50);
+        }
+        assert!(saw_pmtud_pkt, "expected a 1360-byte padded DPLPMTUD probe");
+        assert_eq!(a.path, da);
+        assert_eq!(a.path_mtu(), MAX_PMTUD_PACKET);
+
+        // Now simulate a path MTU blackhole: drop all packets from `a` so 2 PTOs fire
+        a.write(id, &[42u8; 4096], t).unwrap();
+        while a.poll_transmit(t).is_some() {}
+        for _ in 0..20 {
+            t += Duration::from_millis(250);
+            a.tick(t);
+            while a.poll_transmit(t).is_some() {}
+            if a.path_mtu() == SAFE_RELAY_PEER_PACKET {
+                break;
+            }
+        }
+        assert_eq!(
+            a.path_mtu(),
+            SAFE_RELAY_PEER_PACKET,
+            "blackhole should drop MTU back to SAFE_RELAY_PEER_PACKET"
+        );
+    }
+
+    #[test]
+    fn udp_answered_resets_on_relay_fallback() {
+        use crate::wire::Packet;
+        let (mut a, mut b, now) = pair(true);
+        a.set_relay_ok(true, now);
+        b.set_relay_ok(true, now);
+        let da = PathAddr::Udp("10.0.0.2:7701".parse().unwrap());
+        let db = PathAddr::Udp("10.0.0.1:7701".parse().unwrap());
+        a.add_candidate(da, Origin::Local, now);
+        b.add_candidate(db, Origin::Local, now);
+        let _id = a.open_stream(now).unwrap();
+        let mut t = now;
+        for _ in 0..20 {
+            a.tick(t);
+            b.tick(t);
+            while let Some((to, p)) = a.poll_transmit(t) {
+                let from = if to == da { db } else { PathAddr::Relay };
+                if let Some(Packet::Data {
+                    receiver,
+                    counter,
+                    header,
+                    ciphertext,
+                }) = wire::parse_packet(&p)
+                {
+                    b.handle(t, from, receiver, counter, header, ciphertext);
+                }
+            }
+            while let Some((to, p)) = b.poll_transmit(t) {
+                let from = if to == db { da } else { PathAddr::Relay };
+                if let Some(Packet::Data {
+                    receiver,
+                    counter,
+                    header,
+                    ciphertext,
+                }) = wire::parse_packet(&p)
+                {
+                    a.handle(t, from, receiver, counter, header, ciphertext);
+                }
+            }
+            if a.path == da {
+                break;
+            }
+            t += Duration::from_millis(50);
+        }
+        assert_eq!(a.path, da);
+        // Drain prior events
+        while a.poll_event().is_some() {}
+
+        // Now block all UDP (only deliver relay packets): trust expires -> fallback to Relay ->
+        // udp_answered resets -> WantTcp fires again!
+        let mut wanted_tcp = false;
+        for _ in 0..40 {
+            t += Duration::from_millis(500);
+            a.tick(t);
+            b.tick(t);
+            while let Some((to, p)) = a.poll_transmit(t) {
+                if to == PathAddr::Relay {
+                    deliver(&mut b, t, &p);
+                }
+            }
+            while let Some((to, p)) = b.poll_transmit(t) {
+                if to == PathAddr::Relay {
+                    deliver(&mut a, t, &p);
+                }
+            }
+            while let Some(e) = a.poll_event() {
+                if matches!(e, Event::WantTcp(ref addrs) if addrs.contains(&"10.0.0.2:7701".parse().unwrap()))
+                {
+                    wanted_tcp = true;
+                }
+            }
+            if wanted_tcp {
+                break;
+            }
+        }
+        assert!(wanted_tcp, "expected WantTcp after falling back from UDP to relay");
     }
 }

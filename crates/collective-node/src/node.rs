@@ -23,7 +23,7 @@ use collective::stream::Read as StreamRead;
 use collective::wire::PathAddr;
 use collective::{Error, Result};
 
-use crate::{netif, os, portmap};
+use crate::{http, netif, os, portmap};
 
 /// The machine's port, unless told otherwise
 pub const DEFAULT_PORT: u16 = 7701;
@@ -62,6 +62,13 @@ pub struct Config {
     pub portmap: bool,
     /// `HOST:PORT`s where this machine can be reached too
     pub advertise: Vec<String>,
+    /// Wrap outbound relay TCP connections in an HTTP/1.1 `Upgrade: collective`
+    /// handshake (for traversing HTTP firewalls or nginx/Caddy TLS termination).
+    /// Also auto-enabled for ports 80/443 or when an HTTP proxy is used.
+    pub http_upgrade: bool,
+    /// Optional HTTP `CONNECT` proxy (`http://[user:pass@]host:port`) for
+    /// outbound relay TCP connections; None checks `COLLECTIVE_PROXY`/`HTTPS_PROXY`.
+    pub http_proxy: Option<String>,
     /// override the ephemeral re-handshake interval (None: protocol default, 1 hour)
     pub rekey_after: Option<Duration>,
     /// a line for each thing that happens
@@ -80,6 +87,8 @@ impl Config {
             direct: true,
             portmap: true,
             advertise: Vec::new(),
+            http_upgrade: false,
+            http_proxy: None,
             rekey_after: None,
             log: None,
         }
@@ -118,6 +127,10 @@ pub struct Status {
     pub key: KeyId,
     pub port: u16,
     pub relay: bool,
+    /// Currently selected lowest-RTT home relay
+    pub home_relay: Option<KeyId>,
+    /// Whether this node detected an endpoint-dependent (hard/symmetric) NAT
+    pub hard_nat: bool,
     pub endpoints: Vec<String>,
     pub peers: Vec<PeerStatus>,
 }
@@ -169,6 +182,7 @@ struct Shared {
     accept_cv: Condvar,
     stopping: AtomicBool,
     stopped: AtomicBool,
+    net_changed: AtomicBool,
     mapped: Mutex<Option<Option<SocketAddr>>>,
 }
 
@@ -246,6 +260,7 @@ impl Node {
             accept_cv: Condvar::new(),
             stopping: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            net_changed: AtomicBool::new(false),
             mapped: Mutex::new(None),
         });
         let mapper = (config.portmap && config.direct).then(|| {
@@ -258,6 +273,19 @@ impl Node {
                 }),
             )
         });
+        let link_watcher = {
+            let s = shared.clone();
+            Some(netif::LinkWatcher::spawn(Box::new(move || {
+                s.net_changed.store(true, Ordering::SeqCst);
+                let _ = s.waker.wake();
+            })))
+        };
+        let proxy = config
+            .http_proxy
+            .as_deref()
+            .and_then(http::ProxyConfig::parse)
+            .or_else(http::ProxyConfig::from_env);
+        let nat64_prefix = netif::detect_nat64_prefix();
         let mut rt = Runtime {
             poll,
             sockets,
@@ -266,10 +294,14 @@ impl Node {
             streams: HashMap::new(),
             waiting: HashMap::new(),
             unresolved: Vec::new(),
+            proxy,
+            nat64_prefix,
+            relay_addrs: HashSet::new(),
             config,
             next_netif: now + NETIF_EVERY,
             next_save: now,
             mapper,
+            link_watcher,
         };
         let thread = std::thread::Builder::new()
             .name("collective".into())
@@ -544,10 +576,22 @@ impl Drop for Stream {
 
 // ---- the poll loop
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TcpPhase {
+    Connecting,
+    ProxyConnect,
+    HttpUpgrade,
+    Ready,
+}
+
 struct TcpConn {
     stream: TcpStream,
+    /// Logical peer/relay address as known to `Core` (even when dialed via a proxy)
     addr: SocketAddr,
-    connecting: bool,
+    phase: TcpPhase,
+    /// Whether to perform HTTP/1.1 `Upgrade: collective` once TCP (and any proxy CONNECT) completes
+    upgrade: bool,
+    proxy_auth: Option<String>,
     rbuf: Vec<u8>,
     wbuf: VecDeque<u8>,
     last: Instant,
@@ -561,6 +605,8 @@ struct Sockets {
     tcp6: Option<TcpListener>,
     conns: HashMap<Token, TcpConn>,
     by_addr: HashMap<SocketAddr, Token>,
+    birthday_udp: HashMap<u16, (Token, UdpSocket)>,
+    birthday_by_token: HashMap<Token, u16>,
     next_token: usize,
 }
 
@@ -575,6 +621,7 @@ fn bind_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     s.set_nonblocking(true)?;
     s.bind(&addr.into())?;
     crate::netif::quiet_udp(&s);
+    crate::netif::set_dont_frag(&s, addr.is_ipv6());
     Ok(s.into())
 }
 
@@ -621,6 +668,8 @@ impl Sockets {
             tcp6: tcp6.map(TcpListener::from_std),
             conns: HashMap::new(),
             by_addr: HashMap::new(),
+            birthday_udp: HashMap::new(),
+            birthday_by_token: HashMap::new(),
             next_token: FIRST_CONN,
         };
         let r = poll.registry();
@@ -639,19 +688,71 @@ impl Sockets {
         Ok(s)
     }
 
-    fn send_udp(&self, to: SocketAddr, data: &[u8]) {
-        let sock = if to.is_ipv4() { &self.udp4 } else { &self.udp6 };
-        if let Some(s) = sock {
+    fn send_udp(&self, to: SocketAddr, data: &[u8], nat64: Option<[u8; 12]>) {
+        if let SocketAddr::V4(v4) = to {
+            if let Some(s) = &self.udp4 {
+                match s.send_to(data, to) {
+                    Ok(_) => return,
+                    Err(_) if nat64.is_some() => {}
+                    Err(_) => return,
+                }
+            }
+            // IPv6-only host with NAT64 prefix: synthesize IPv6 destination
+            if let (Some(prefix), Some(s6)) = (nat64, &self.udp6) {
+                let synth = SocketAddr::new(
+                    IpAddr::V6(netif::synthesize_nat64(&prefix, *v4.ip())),
+                    v4.port(),
+                );
+                let _ = s6.send_to(data, synth);
+            }
+        } else if let Some(s) = &self.udp6 {
             let _ = s.send_to(data, to);
         }
     }
 
+    fn send_udp_from(&mut self, poll: &Poll, sock_id: u16, to: SocketAddr, data: &[u8]) {
+        if let Some((_, s)) = self.birthday_udp.get(&sock_id) {
+            let _ = s.send_to(data, to);
+            return;
+        }
+        let bind_addr: SocketAddr = if to.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let Ok(std_sock) = bind_udp(bind_addr) else {
+            return;
+        };
+        let mut s = UdpSocket::from_std(std_sock);
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        if poll.registry().register(&mut s, token, Interest::READABLE).is_err() {
+            return;
+        }
+        let _ = s.send_to(data, to);
+        self.birthday_by_token.insert(token, sock_id);
+        self.birthday_udp.insert(sock_id, (token, s));
+    }
+
+    fn close_udp_sockets(&mut self, poll: &Poll, ids: &[u16]) {
+        for id in ids {
+            if let Some((tok, mut s)) = self.birthday_udp.remove(id) {
+                self.birthday_by_token.remove(&tok);
+                let _ = poll.registry().deregister(&mut s);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn add_conn(
         &mut self,
         poll: &Poll,
         mut stream: TcpStream,
         addr: SocketAddr,
         connecting: bool,
+        via_proxy: bool,
+        proxy_auth: Option<String>,
+        upgrade: bool,
     ) -> io::Result<()> {
         let token = Token(self.next_token);
         self.next_token += 1;
@@ -663,17 +764,27 @@ impl Sockets {
         {
             let _ = poll.registry().deregister(&mut c.stream);
         }
-        self.conns.insert(
-            token,
-            TcpConn {
-                stream,
-                addr,
-                connecting,
-                rbuf: Vec::new(),
-                wbuf: VecDeque::new(),
-                last: Instant::now(),
-            },
-        );
+        let phase = if connecting {
+            TcpPhase::Connecting
+        } else {
+            TcpPhase::Ready
+        };
+        let mut conn = TcpConn {
+            stream,
+            addr,
+            phase,
+            upgrade,
+            proxy_auth: if via_proxy { proxy_auth } else { None },
+            rbuf: Vec::new(),
+            wbuf: VecDeque::new(),
+            last: Instant::now(),
+        };
+        if via_proxy && connecting {
+            // Remember we need ProxyConnect after TCP connect completes by encoding
+            // `Some("")` in `proxy_auth` when auth is absent.
+            conn.proxy_auth.get_or_insert_with(String::new);
+        }
+        self.conns.insert(token, conn);
         Ok(())
     }
 
@@ -702,10 +813,15 @@ struct Runtime {
     streams: HashMap<StreamKey, Arc<StreamShared>>,
     waiting: HashMap<KeyId, Vec<Waiter>>,
     unresolved: Vec<(String, String, mpsc::Sender<Result<Stream>>, Instant)>,
+    proxy: Option<http::ProxyConfig>,
+    nat64_prefix: Option<[u8; 12]>,
+    /// Resolved socket addresses known to belong to relays (eligible for HTTP proxy / Upgrade)
+    relay_addrs: HashSet<SocketAddr>,
     config: Config,
     next_netif: Instant,
     next_save: Instant,
     mapper: Option<portmap::PortMapper>,
+    link_watcher: Option<netif::LinkWatcher>,
 }
 
 fn local_addrs(direct: bool) -> Vec<IpAddr> {
@@ -757,6 +873,9 @@ impl Runtime {
                     WAKER => {}
                     UDP4 | UDP6 => self.read_udp(ev.token(), now, &mut buf),
                     TCP4 | TCP6 => self.accept_tcp(ev.token()),
+                    t if self.sockets.birthday_by_token.contains_key(&t) => {
+                        self.read_birthday_udp(t, now, &mut buf);
+                    }
                     t => self.tcp_event(t, ev.is_readable(), ev.is_writable(), now),
                 }
             }
@@ -766,6 +885,16 @@ impl Runtime {
                     self.log(&format!("port mapped: {a}"));
                 }
                 self.core.set_mapped(now, m);
+            }
+            if self.shared.net_changed.swap(false, Ordering::SeqCst) {
+                self.next_netif = now + NETIF_EVERY;
+                self.core
+                    .set_local_addrs(now, local_addrs(self.config.direct));
+                self.nat64_prefix = netif::detect_nat64_prefix();
+                if let Some(m) = &self.mapper {
+                    m.refresh();
+                }
+                self.core.network_changed(now);
             }
             if self.next_netif <= now {
                 self.next_netif = now + NETIF_EVERY;
@@ -791,6 +920,7 @@ impl Runtime {
         if let Some(m) = self.mapper.take() {
             m.stop();
         }
+        self.link_watcher = None;
         self.shared.stopped.store(true, Ordering::SeqCst);
         for s in self.streams.values() {
             let mut st = s.lock();
@@ -826,13 +956,51 @@ impl Runtime {
             };
             let Some(sock) = sock else { return };
             match sock.recv_from(buf) {
-                Ok((n, from)) => self.core.handle_udp(now, from, &buf[..n]),
+                Ok((n, from)) => {
+                    let from = self.unsynthesize_nat64(from);
+                    self.core.handle_udp(now, from, &buf[..n]);
+                }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
                 // an ICMP error about an earlier datagram (Windows): more may follow
                 Err(e) if crate::netif::is_transient(&e) => {}
                 Err(_) => return,
             }
         }
+    }
+
+    fn read_birthday_udp(&mut self, t: Token, now: Instant, buf: &mut [u8]) {
+        let Some(&sock_id) = self.sockets.birthday_by_token.get(&t) else {
+            return;
+        };
+        loop {
+            let Some((_, sock)) = self.sockets.birthday_udp.get(&sock_id) else {
+                return;
+            };
+            match sock.recv_from(buf) {
+                Ok((n, from)) => {
+                    let from = self.unsynthesize_nat64(from);
+                    self.core.handle_udp_on(now, sock_id, from, &buf[..n]);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                Err(e) if crate::netif::is_transient(&e) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Maps an incoming NAT64 IPv6 source address (`prefix || v4`) back to its
+    /// IPv4 address so `Core` matches it with the original IPv4 candidate/relay.
+    fn unsynthesize_nat64(&self, addr: SocketAddr) -> SocketAddr {
+        if let (Some(prefix), SocketAddr::V6(v6)) = (self.nat64_prefix, addr) {
+            let o = v6.ip().octets();
+            if o[..12] == prefix {
+                return SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15])),
+                    v6.port(),
+                );
+            }
+        }
+        addr
     }
 
     fn accept_tcp(&mut self, t: Token) {
@@ -845,7 +1013,15 @@ impl Runtime {
             let Some(l) = l else { return };
             match l.accept() {
                 Ok((s, addr)) => {
-                    let _ = self.sockets.add_conn(&self.poll, s, canonical(addr), false);
+                    let _ = self.sockets.add_conn(
+                        &self.poll,
+                        s,
+                        canonical(addr),
+                        false,
+                        false,
+                        None,
+                        false,
+                    );
                 }
                 Err(_) => return,
             }
@@ -857,13 +1033,26 @@ impl Runtime {
             return;
         };
         let mut dead = false;
-        if c.connecting && (writable || readable) {
+        let mut became_ready = None;
+        if c.phase == TcpPhase::Connecting && (writable || readable) {
             match c.stream.peer_addr() {
                 Ok(_) => {
-                    c.connecting = false;
-                    let addr = c.addr;
-                    self.core.tcp_connected(now, addr);
-                    self.transmit(now);
+                    if let Some(auth) = c.proxy_auth.take() {
+                        let auth_opt = (!auth.is_empty()).then_some(auth);
+                        let req = http::connect_request(
+                            &c.addr.to_string(),
+                            auth_opt.as_deref(),
+                        );
+                        c.wbuf.extend(req);
+                        c.phase = TcpPhase::ProxyConnect;
+                    } else if c.upgrade {
+                        let req = http::upgrade_request(&c.addr.to_string());
+                        c.wbuf.extend(req);
+                        c.phase = TcpPhase::HttpUpgrade;
+                    } else {
+                        c.phase = TcpPhase::Ready;
+                        became_ready = Some(c.addr);
+                    }
                 }
                 Err(e) if e.kind() == ErrorKind::NotConnected => {
                     if let Ok(Some(_)) | Err(_) = c.stream.take_error() {
@@ -873,8 +1062,15 @@ impl Runtime {
                 Err(_) => dead = true,
             }
         }
+        if let Some(addr) = became_ready {
+            self.core.tcp_connected(now, addr);
+            self.transmit(now);
+        }
         if !dead && let Some(c) = self.sockets.conns.get_mut(&t) {
-            if readable && !c.connecting {
+            if c.phase != TcpPhase::Connecting && flush_tcp(c).is_err() {
+                dead = true;
+            }
+            if !dead && readable && c.phase != TcpPhase::Connecting {
                 let mut buf = [0u8; 16384];
                 loop {
                     match c.stream.read(&mut buf) {
@@ -894,6 +1090,54 @@ impl Runtime {
                         }
                     }
                 }
+                if !dead && c.phase == TcpPhase::ProxyConnect {
+                    if let Some(end) = http::find_header_end(&c.rbuf) {
+                        let ok = http::parse_status(&c.rbuf[..end])
+                            .is_some_and(|s| (200..300).contains(&s));
+                        c.rbuf.drain(..end + 4);
+                        if !ok {
+                            dead = true;
+                        } else if c.upgrade {
+                            let req = http::upgrade_request(&c.addr.to_string());
+                            c.wbuf.extend(req);
+                            c.phase = TcpPhase::HttpUpgrade;
+                            if flush_tcp(c).is_err() {
+                                dead = true;
+                            }
+                        } else {
+                            c.phase = TcpPhase::Ready;
+                            let addr = c.addr;
+                            self.core.tcp_connected(now, addr);
+                            self.transmit(now);
+                        }
+                    } else if c.rbuf.len() > 8192 {
+                        dead = true;
+                    }
+                }
+            }
+            if !dead
+                && let Some(c) = self.sockets.conns.get_mut(&t)
+                && c.phase == TcpPhase::HttpUpgrade
+            {
+                if let Some(end) = http::find_header_end(&c.rbuf) {
+                    let ok = http::parse_status(&c.rbuf[..end]) == Some(101);
+                    c.rbuf.drain(..end + 4);
+                    if !ok {
+                        dead = true;
+                    } else {
+                        c.phase = TcpPhase::Ready;
+                        let addr = c.addr;
+                        self.core.tcp_connected(now, addr);
+                        self.transmit(now);
+                    }
+                } else if c.rbuf.len() > 8192 {
+                    dead = true;
+                }
+            }
+            if !dead
+                && let Some(c) = self.sockets.conns.get_mut(&t)
+                && c.phase == TcpPhase::Ready
+            {
                 let addr = c.addr;
                 let mut packets = Vec::new();
                 while c.rbuf.len() >= 2 {
@@ -908,8 +1152,9 @@ impl Runtime {
                     self.core.handle_tcp(now, addr, &p);
                 }
             }
-            if let Some(c) = self.sockets.conns.get_mut(&t)
-                && !c.connecting
+            if !dead
+                && let Some(c) = self.sockets.conns.get_mut(&t)
+                && c.phase != TcpPhase::Connecting
                 && flush_tcp(c).is_err()
             {
                 dead = true;
@@ -935,10 +1180,27 @@ impl Runtime {
         }
     }
 
+    fn is_relay_addr(&self, addr: &SocketAddr) -> bool {
+        if self.relay_addrs.contains(addr) {
+            return true;
+        }
+        self.config
+            .membership
+            .all_relays()
+            .iter()
+            .any(|r| r.addr.parse::<SocketAddr>().ok().map(canonical) == Some(*addr))
+    }
+
     fn transmit(&mut self, now: Instant) {
         while let Some(t) = self.core.poll_transmit(now) {
             match t {
-                Transmit::Udp(to, data) => self.sockets.send_udp(to, &data),
+                Transmit::Udp(to, data) => self.sockets.send_udp(to, &data, self.nat64_prefix),
+                Transmit::UdpFrom(sock_id, to, data) => {
+                    self.sockets.send_udp_from(&self.poll, sock_id, to, &data);
+                }
+                Transmit::CloseUdpSockets(ids) => {
+                    self.sockets.close_udp_sockets(&self.poll, &ids);
+                }
                 Transmit::Tcp(to, data) => {
                     let Some(&tok) = self.sockets.by_addr.get(&to) else {
                         continue;
@@ -950,7 +1212,7 @@ impl Runtime {
                     c.wbuf.extend(&(data.len() as u16).to_be_bytes());
                     c.wbuf.extend(&data);
                     c.last = now;
-                    if !c.connecting && flush_tcp(c).is_err() {
+                    if c.phase == TcpPhase::Ready && flush_tcp(c).is_err() {
                         self.sockets.remove_conn(&self.poll, tok);
                         self.core.tcp_closed(now, to);
                     }
@@ -959,16 +1221,57 @@ impl Runtime {
                     if self.sockets.by_addr.contains_key(&to) {
                         continue;
                     }
-                    if let Ok(s) = TcpStream::connect(to) {
-                        let _ = self.sockets.add_conn(&self.poll, s, to, true);
+                    let is_relay = self.is_relay_addr(&to);
+                    let use_proxy = is_relay
+                        && !to.ip().is_loopback()
+                        && self.proxy.is_some();
+                    let use_upgrade = is_relay
+                        && (self.config.http_upgrade
+                            || use_proxy
+                            || to.port() == 80
+                            || to.port() == 443);
+                    let dial_target = if use_proxy {
+                        self.proxy
+                            .as_ref()
+                            .and_then(|p| p.addr.to_socket_addrs().ok()?.next())
+                            .unwrap_or(to)
+                    } else if let (Some(prefix), SocketAddr::V4(v4)) = (self.nat64_prefix, to) {
+                        // On IPv6-only NAT64 networks, try direct IPv4 first, else NAT64
+                        if self.sockets.udp4.is_none() {
+                            SocketAddr::new(
+                                IpAddr::V6(netif::synthesize_nat64(&prefix, *v4.ip())),
+                                v4.port(),
+                            )
+                        } else {
+                            to
+                        }
+                    } else {
+                        to
+                    };
+                    let proxy_auth = use_proxy
+                        .then(|| self.proxy.as_ref().and_then(|p| p.auth_b64.clone()))
+                        .flatten();
+                    if let Ok(s) = TcpStream::connect(dial_target) {
+                        let _ = self.sockets.add_conn(
+                            &self.poll,
+                            s,
+                            to,
+                            true,
+                            use_proxy,
+                            proxy_auth,
+                            use_upgrade,
+                        );
                     }
                 }
                 // the relay's name: looked up here, on this thread
                 Transmit::Resolve(host) => {
-                    let addrs = host
+                    let addrs: Vec<SocketAddr> = host
                         .to_socket_addrs()
                         .map(|a| a.collect())
                         .unwrap_or_default();
+                    for a in &addrs {
+                        self.relay_addrs.insert(canonical(*a));
+                    }
                     self.core.relay_resolved(now, &host, addrs);
                 }
             }
@@ -1064,6 +1367,8 @@ impl Runtime {
             key: self.core.key(),
             port: self.sockets.port,
             relay: self.core.relay_up(),
+            home_relay: self.core.home_relay(),
+            hard_nat: self.core.hard_nat(),
             endpoints: self
                 .core
                 .endpoints()

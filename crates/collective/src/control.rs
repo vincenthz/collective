@@ -34,6 +34,8 @@ pub struct Member {
     pub cert: Vec<u8>,
     pub online: bool,
     pub endpoints: Vec<Endpoint>,
+    /// The relay this service prefers to receive forwarded packets through
+    pub home_relay: Option<KeyId>,
 }
 
 /// A join request, as the admin sees it
@@ -66,6 +68,10 @@ pub enum PeerMsg {
         /// founder's signing public key (optional, for bootstrapping)
         founder: Option<Vec<u8>>,
         endpoints: Vec<Endpoint>,
+        /// sender's current home relay (lowest-RTT relay)
+        home_relay: Option<KeyId>,
+        /// true if sender detected endpoint-dependent (hard/symmetric) NAT
+        hard_nat: bool,
     },
     /// Responder asks initiator for admin lists after `since` before sending Hello
     NeedAdmins {
@@ -73,6 +79,14 @@ pub enum PeerMsg {
     },
     Endpoints {
         endpoints: Vec<Endpoint>,
+    },
+    /// Synchronized hole-punching trigger ("CallMeMaybe"): asks the peer to
+    /// immediately probe our endpoints while we probe theirs. If `birthday` is
+    /// set (or one side has `hard_nat`), both sides run a birthday-paradox round.
+    Punch {
+        endpoints: Vec<Endpoint>,
+        hard_nat: bool,
+        birthday: bool,
     },
     Crl {
         crl: Vec<u8>,
@@ -107,9 +121,13 @@ pub enum ToRelay {
         /// founder's signing public key (matches collective id)
         founder: Option<Vec<u8>>,
         endpoints: Vec<Endpoint>,
+        /// member's chosen lowest-RTT home relay (None: this relay)
+        home_relay: Option<KeyId>,
     },
     Endpoints {
         endpoints: Vec<Endpoint>,
+        /// updated home relay, if changed
+        home_relay: Option<KeyId>,
     },
     Directory {
         id: u64,
@@ -359,7 +377,8 @@ impl Write for Member {
         Fields::new(w)
             .field("cert", &self.cert)
             .field("online", &self.online)
-            .field("endpoints", &self.endpoints);
+            .field("endpoints", &self.endpoints)
+            .opt("home_relay", &self.home_relay);
     }
 }
 
@@ -370,6 +389,7 @@ impl Read<'_> for Member {
             cert: m.req("cert")?,
             online: m.or_default("online")?,
             endpoints: m.or_default("endpoints")?,
+            home_relay: m.opt("home_relay")?,
         })
     }
 }
@@ -433,19 +453,33 @@ impl Message for PeerMsg {
                 admins,
                 founder,
                 endpoints,
+                home_relay,
+                hard_nat,
             } => {
                 Fields::tagged(w, "t", "hello")
                     .field("cert", cert)
                     .field("crl", crl)
                     .field("admins", admins)
                     .opt("founder", founder)
-                    .field("endpoints", endpoints);
+                    .field("endpoints", endpoints)
+                    .opt("home_relay", home_relay)
+                    .field("hard_nat", hard_nat);
             }
             PeerMsg::NeedAdmins { since } => {
                 Fields::tagged(w, "t", "need_admins").field("since", since);
             }
             PeerMsg::Endpoints { endpoints } => {
                 Fields::tagged(w, "t", "endpoints").field("endpoints", endpoints);
+            }
+            PeerMsg::Punch {
+                endpoints,
+                hard_nat,
+                birthday,
+            } => {
+                Fields::tagged(w, "t", "punch")
+                    .field("endpoints", endpoints)
+                    .field("hard_nat", hard_nat)
+                    .field("birthday", birthday);
             }
             PeerMsg::Crl { crl } => {
                 Fields::tagged(w, "t", "crl").field("crl", crl);
@@ -479,12 +513,19 @@ impl Message for PeerMsg {
                 admins: m.or_default("admins")?,
                 founder: m.opt("founder")?,
                 endpoints: m.or_default("endpoints")?,
+                home_relay: m.opt("home_relay")?,
+                hard_nat: m.or_default("hard_nat")?,
             },
             "need_admins" => PeerMsg::NeedAdmins {
                 since: m.or_default("since")?,
             },
             "endpoints" => PeerMsg::Endpoints {
                 endpoints: m.req("endpoints")?,
+            },
+            "punch" => PeerMsg::Punch {
+                endpoints: m.or_default("endpoints")?,
+                hard_nat: m.or_default("hard_nat")?,
+                birthday: m.or_default("birthday")?,
             },
             "crl" => PeerMsg::Crl { crl: m.req("crl")? },
             "admins" => PeerMsg::Admins {
@@ -514,16 +555,23 @@ impl Message for ToRelay {
                 admins,
                 founder,
                 endpoints,
+                home_relay,
             } => {
                 Fields::tagged(w, "t", "register")
                     .field("id", id)
                     .field("cert", cert)
                     .field("admins", admins)
                     .opt("founder", founder)
-                    .field("endpoints", endpoints);
+                    .field("endpoints", endpoints)
+                    .opt("home_relay", home_relay);
             }
-            ToRelay::Endpoints { endpoints } => {
-                Fields::tagged(w, "t", "endpoints").field("endpoints", endpoints);
+            ToRelay::Endpoints {
+                endpoints,
+                home_relay,
+            } => {
+                Fields::tagged(w, "t", "endpoints")
+                    .field("endpoints", endpoints)
+                    .opt("home_relay", home_relay);
             }
             ToRelay::Directory {
                 id,
@@ -577,9 +625,11 @@ impl Message for ToRelay {
                 admins: m.or_default("admins")?,
                 founder: m.opt("founder")?,
                 endpoints: m.or_default("endpoints")?,
+                home_relay: m.opt("home_relay")?,
             },
             "endpoints" => ToRelay::Endpoints {
                 endpoints: m.req("endpoints")?,
+                home_relay: m.opt("home_relay")?,
             },
             "directory" => ToRelay::Directory {
                 id: m.req("id")?,
@@ -1002,6 +1052,7 @@ mod tests {
             cert: vec![1; 150],
             online: true,
             endpoints: vec![ep.clone()],
+            home_relay: Some(key),
         };
         round(PeerMsg::Hello {
             cert: vec![1; 200],
@@ -1009,6 +1060,13 @@ mod tests {
             admins: 1,
             founder: Some(admin.public.to_bytes()),
             endpoints: vec![ep.clone()],
+            home_relay: Some(key),
+            hard_nat: true,
+        });
+        round(PeerMsg::Punch {
+            endpoints: vec![ep.clone()],
+            hard_nat: true,
+            birthday: true,
         });
         round(PeerMsg::NeedAdmins { since: 2 });
         round(PeerMsg::RekeyInit {
@@ -1037,6 +1095,7 @@ mod tests {
             admins: 0,
             founder: Some(admin.public.to_bytes()),
             endpoints: vec![ep],
+            home_relay: Some(key),
         });
         round(ToRelay::Directory {
             id: 2,

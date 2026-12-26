@@ -25,32 +25,53 @@ pub struct RelayClient {
 
 impl RelayClient {
     /// A call from `me` to `relay`, for `collective`: once the handshake is
-    /// done
+    /// done (automatically honours `COLLECTIVE_PROXY`/`HTTPS_PROXY` for
+    /// non-loopback relays and uses HTTP/1.1 Upgrade on ports 80/443).
     pub fn connect(me: &Identity, relay: &RelayAddr, collective: &CollectiveId) -> Result<RelayClient> {
+        let proxy = crate::http::ProxyConfig::from_env();
+        let http_upgrade = proxy.is_some()
+            || relay.addr.ends_with(":80")
+            || relay.addr.ends_with(":443");
+        Self::connect_with(me, relay, collective, proxy.as_ref(), http_upgrade)
+    }
+
+    /// Connects to `relay` with explicit HTTP `CONNECT` proxy and HTTP/1.1 `Upgrade` settings.
+    pub fn connect_with(
+        me: &Identity,
+        relay: &RelayAddr,
+        collective: &CollectiveId,
+        proxy: Option<&crate::http::ProxyConfig>,
+        http_upgrade: bool,
+    ) -> Result<RelayClient> {
         let addrs: Vec<_> = relay
             .addr
             .to_socket_addrs()
             .map_err(|e| Error::Unreachable(format!("{}: {e}", relay.addr)))?
             .collect();
         let mut last = Error::Unreachable(format!("{}: no address", relay.addr));
-        let mut tcp = None;
+        let mut connected = None;
         for a in addrs {
-            match TcpStream::connect_timeout(&a, Duration::from_secs(5)) {
-                Ok(s) => {
-                    tcp = Some(s);
+            match crate::http::dial_blocking(
+                a,
+                &relay.addr,
+                proxy,
+                http_upgrade,
+                Duration::from_secs(5),
+            ) {
+                Ok((s, leftover)) => {
+                    connected = Some((s, a, leftover));
                     break;
                 }
-                Err(e) => last = Error::Unreachable(format!("{}: {e}", relay.addr)),
+                Err(_) => last = Error::Unreachable(format!("{}: connect failed", relay.addr)),
             }
         }
-        let tcp = tcp.ok_or(last)?;
-        tcp.set_nodelay(true)?;
-        let path = PathAddr::Tcp(tcp.peer_addr()?);
+        let (tcp, remote, rbuf) = connected.ok_or(last)?;
+        let path = PathAddr::Tcp(remote);
         let call = RelayCall::new(me, relay, collective, path, Instant::now(), crate::os::random())?;
         let mut c = RelayClient {
             tcp,
             call,
-            rbuf: Vec::new(),
+            rbuf,
             addr: relay.addr.clone(),
         };
         loop {

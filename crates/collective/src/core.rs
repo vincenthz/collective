@@ -779,6 +779,29 @@ impl Core {
         }
     }
 
+    /// Updates advertised endpoints (e.g. after async DNS resolution of DDNS hostnames)
+    pub fn set_advertised(&mut self, now: Instant, addrs: Vec<SocketAddr>) {
+        if !self.config.direct {
+            return;
+        }
+        let port = self.config.port;
+        let resolved: Vec<SocketAddr> = addrs
+            .into_iter()
+            .map(|a| {
+                let a = canonical(a);
+                if a.port() == 0 {
+                    SocketAddr::new(a.ip(), port)
+                } else {
+                    a
+                }
+            })
+            .collect();
+        if resolved != self.advertised {
+            self.advertised = resolved;
+            self.endpoints_changed(now);
+        }
+    }
+
     fn set_reflexive(&mut self, now: Instant, dest_ip: Option<IpAddr>, a: SocketAddr) {
         let a = canonical(a);
         if !usable(&a) || !self.config.direct {

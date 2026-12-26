@@ -7,6 +7,7 @@
 //! application that wants them there.
 
 pub mod admin;
+pub mod dns;
 pub mod files;
 pub mod fsec;
 pub mod http;

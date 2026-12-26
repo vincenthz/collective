@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -23,12 +23,13 @@ use collective::stream::Read as StreamRead;
 use collective::wire::PathAddr;
 use collective::{Error, Result};
 
-use crate::{http, netif, os, portmap};
+use crate::{dns, http, netif, os, portmap};
 
 /// The machine's port, unless told otherwise
 pub const DEFAULT_PORT: u16 = 7701;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const NETIF_EVERY: Duration = Duration::from_secs(10);
+const ADVERTISE_DNS_EVERY: Duration = Duration::from_secs(5 * 60);
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 /// What a stream keeps for the application, each way
 const APP_BUFFER: usize = 256 * 1024;
@@ -224,11 +225,12 @@ impl Node {
         let core_config = core::Config {
             port,
             direct: config.direct,
-            // looked up once; one that can't be is left out
+            // IP literals take effect immediately; hostnames resolve asynchronously
+            // off the event loop via `dns::Resolver`.
             advertise: config
                 .advertise
                 .iter()
-                .filter_map(|a| a.to_socket_addrs().ok()?.next())
+                .filter_map(|a| a.parse::<SocketAddr>().ok())
                 .collect(),
         };
         let mut core = Core::new(
@@ -285,7 +287,32 @@ impl Node {
             .as_deref()
             .and_then(http::ProxyConfig::parse)
             .or_else(http::ProxyConfig::from_env);
-        let nat64_prefix = netif::detect_nat64_prefix();
+        let dns = {
+            let s = shared.clone();
+            dns::Resolver::new(Arc::new(move || {
+                let _ = s.waker.wake();
+            }))
+        };
+        let proxy_addrs = proxy
+            .as_ref()
+            .and_then(|p| p.addr.parse::<SocketAddr>().ok())
+            .map(|a| vec![a])
+            .unwrap_or_default();
+        if let Some(p) = &proxy
+            && proxy_addrs.is_empty()
+        {
+            dns.resolve_proxy(p.addr.clone());
+        }
+        // Kick off non-blocking NAT64 probe and any non-literal advertised hostnames
+        dns.detect_nat64();
+        if config.direct
+            && config
+                .advertise
+                .iter()
+                .any(|a| a.parse::<SocketAddr>().is_err())
+        {
+            dns.resolve_advertise(config.advertise.clone());
+        }
         let mut rt = Runtime {
             poll,
             sockets,
@@ -295,10 +322,13 @@ impl Node {
             waiting: HashMap::new(),
             unresolved: Vec::new(),
             proxy,
-            nat64_prefix,
+            proxy_addrs,
+            nat64_prefix: None,
             relay_addrs: HashSet::new(),
+            dns,
             config,
             next_netif: now + NETIF_EVERY,
+            next_advertise_dns: now + ADVERTISE_DNS_EVERY,
             next_save: now,
             mapper,
             link_watcher,
@@ -814,11 +844,14 @@ struct Runtime {
     waiting: HashMap<KeyId, Vec<Waiter>>,
     unresolved: Vec<(String, String, mpsc::Sender<Result<Stream>>, Instant)>,
     proxy: Option<http::ProxyConfig>,
+    proxy_addrs: Vec<SocketAddr>,
     nat64_prefix: Option<[u8; 12]>,
     /// Resolved socket addresses known to belong to relays (eligible for HTTP proxy / Upgrade)
     relay_addrs: HashSet<SocketAddr>,
+    dns: dns::Resolver,
     config: Config,
     next_netif: Instant,
+    next_advertise_dns: Instant,
     next_save: Instant,
     mapper: Option<portmap::PortMapper>,
     link_watcher: Option<netif::LinkWatcher>,
@@ -880,6 +913,7 @@ impl Runtime {
                 }
             }
             self.commands(now);
+            self.drain_dns(now);
             if let Some(m) = self.shared.mapped.lock().unwrap().take() {
                 if let Some(a) = m {
                     self.log(&format!("port mapped: {a}"));
@@ -890,7 +924,13 @@ impl Runtime {
                 self.next_netif = now + NETIF_EVERY;
                 self.core
                     .set_local_addrs(now, local_addrs(self.config.direct));
-                self.nat64_prefix = netif::detect_nat64_prefix();
+                self.dns.detect_nat64();
+                if let Some(p) = &self.proxy {
+                    self.dns.resolve_proxy(p.addr.clone());
+                }
+                if self.config.direct && !self.config.advertise.is_empty() {
+                    self.dns.resolve_advertise(self.config.advertise.clone());
+                }
                 if let Some(m) = &self.mapper {
                     m.refresh();
                 }
@@ -900,6 +940,18 @@ impl Runtime {
                 self.next_netif = now + NETIF_EVERY;
                 self.core
                     .set_local_addrs(now, local_addrs(self.config.direct));
+            }
+            if self.next_advertise_dns <= now {
+                self.next_advertise_dns = now + ADVERTISE_DNS_EVERY;
+                if self.config.direct
+                    && self
+                        .config
+                        .advertise
+                        .iter()
+                        .any(|a| a.parse::<SocketAddr>().is_err())
+                {
+                    self.dns.resolve_advertise(self.config.advertise.clone());
+                }
             }
             // the wall clock, for certificates' expiry, as it is now
             self.core.set_clock(now, os::now_ms());
@@ -933,6 +985,28 @@ impl Runtime {
             }
         }
         self.shared.accept_cv.notify_all();
+    }
+
+    fn drain_dns(&mut self, now: Instant) {
+        for res in self.dns.drain() {
+            match res {
+                dns::Resolution::Relay(host, addrs) => {
+                    for a in &addrs {
+                        self.relay_addrs.insert(canonical(*a));
+                    }
+                    self.core.relay_resolved(now, &host, addrs);
+                }
+                dns::Resolution::Proxy(addrs) => {
+                    self.proxy_addrs = addrs;
+                }
+                dns::Resolution::Advertise(addrs) => {
+                    self.core.set_advertised(now, addrs);
+                }
+                dns::Resolution::Nat64(prefix) => {
+                    self.nat64_prefix = prefix;
+                }
+            }
+        }
     }
 
     fn save(&mut self) {
@@ -1231,10 +1305,15 @@ impl Runtime {
                             || to.port() == 80
                             || to.port() == 443);
                     let dial_target = if use_proxy {
-                        self.proxy
-                            .as_ref()
-                            .and_then(|p| p.addr.to_socket_addrs().ok()?.next())
-                            .unwrap_or(to)
+                        match self.proxy_addrs.first().copied() {
+                            Some(a) => a,
+                            None => {
+                                if let Some(p) = &self.proxy {
+                                    self.dns.resolve_proxy(p.addr.clone());
+                                }
+                                continue;
+                            }
+                        }
                     } else if let (Some(prefix), SocketAddr::V4(v4)) = (self.nat64_prefix, to) {
                         // On IPv6-only NAT64 networks, try direct IPv4 first, else NAT64
                         if self.sockets.udp4.is_none() {
@@ -1263,16 +1342,9 @@ impl Runtime {
                         );
                     }
                 }
-                // the relay's name: looked up here, on this thread
+                // Non-blocking background DNS lookup (wakes poll loop on completion)
                 Transmit::Resolve(host) => {
-                    let addrs: Vec<SocketAddr> = host
-                        .to_socket_addrs()
-                        .map(|a| a.collect())
-                        .unwrap_or_default();
-                    for a in &addrs {
-                        self.relay_addrs.insert(canonical(*a));
-                    }
-                    self.core.relay_resolved(now, &host, addrs);
+                    self.dns.resolve_relay(host);
                 }
             }
         }

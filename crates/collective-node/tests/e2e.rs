@@ -719,7 +719,11 @@ fn multi_relay_and_http_upgrade_end_to_end() {
     let p1 = pick_port();
     let p2 = pick_port();
     let r1_addr = relay_addr_for(&r1_keys, suite, p1);
-    let r2_addr = relay_addr_for(&r2_keys, suite, p2);
+    // Use a hostname for relay 2 to exercise non-blocking async DNS resolution end-to-end
+    let r2_addr = RelayAddr {
+        key: r2_keys.id(suite).unwrap(),
+        addr: format!("localhost:{p2}"),
+    };
     let admin = founder(&r1_addr, suite, suite);
 
     let r1 = Relay::start(collective_relay::Config {
